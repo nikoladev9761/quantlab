@@ -87,6 +87,7 @@ jobs:
         run: uv sync --all-packages --extra gui
 
       - name: Build --onedir desktop bundle and verify LGPL-3.0 Qt6 separation
+        shell: bash
         run: |
           uv run python packaging/build_release_bundle.py \
             --version 0.1.0-ci \
