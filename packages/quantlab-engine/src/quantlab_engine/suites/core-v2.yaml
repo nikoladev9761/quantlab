@@ -1,0 +1,7 @@
+name: core-v2
+description: Core retention benchmark suite (MMLU + ARC-Challenge + HellaSwag)
+tasks:
+  - mmlu
+  - arc_challenge
+  - hellaswag
+suite_mode: full

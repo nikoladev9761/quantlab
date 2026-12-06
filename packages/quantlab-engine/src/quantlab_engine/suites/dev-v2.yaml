@@ -1,0 +1,8 @@
+name: dev-v2
+description: Fast dev subset sampled strictly inside the 80% split-v1 scoring partition
+tasks:
+  - mmlu
+  - arc_challenge
+  - hellaswag
+suite_mode: dev
+dev_limit_per_task: 100

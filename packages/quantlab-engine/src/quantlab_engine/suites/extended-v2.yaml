@@ -1,0 +1,8 @@
+name: extended-v2
+description: Extended reasoning suite (core-v2 + GSM8K, auto-enabled by math_logic)
+tasks:
+  - mmlu
+  - arc_challenge
+  - hellaswag
+  - gsm8k
+suite_mode: full

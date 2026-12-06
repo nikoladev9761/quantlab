@@ -1,0 +1,99 @@
+[project]
+name = "quantlab-workspace"
+version = "0.1.0"
+description = "QuantLab v2.5 modular, zero-waste LLM optimization workspace"
+requires-python = ">=3.12,<3.13"
+
+[tool.uv.workspace]
+members = [
+    "packages/quantlab-core",
+    "packages/quantlab-engine",
+    "apps/client",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "import-linter>=2.1",
+    "ruff>=0.8",
+    "pyinstaller>=6.10",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.importlinter]
+root_packages = [
+    "quantlab_core",
+    "quantlab_engine",
+    "quantlab_client",
+]
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "quantlab_core has zero heavy runtime, cloud, Qt, or sibling package dependencies"
+type = "forbidden"
+source_modules = [
+    "quantlab_core",
+]
+forbidden_modules = [
+    "torch",
+    "transformers",
+    "vllm",
+    "google",
+    "PySide6",
+    "quantlab_engine",
+    "quantlab_client",
+]
+
+[[tool.importlinter.contracts]]
+name = "quantlab_client depends on quantlab_core only (no engine or ML stack)"
+type = "forbidden"
+source_modules = [
+    "quantlab_client",
+]
+forbidden_modules = [
+    "quantlab_engine",
+    "torch",
+    "transformers",
+    "vllm",
+]
+
+[[tool.importlinter.contracts]]
+name = "quantlab_engine never imports quantlab_client or PySide6"
+type = "forbidden"
+source_modules = [
+    "quantlab_engine",
+]
+forbidden_modules = [
+    "quantlab_client",
+    "PySide6",
+]
+
+[[tool.importlinter.contracts]]
+name = "Vertical codec plugins are strictly independent of sibling codecs"
+type = "independence"
+modules = [
+    "quantlab_engine.codecs.fp8",
+    "quantlab_engine.codecs.gguf",
+    "quantlab_engine.codecs.awq",
+    "quantlab_engine.codecs.nvfp4",
+]
+
+[[tool.importlinter.contracts]]
+name = "Public workspace never imports private quantlab_pareto packages"
+type = "forbidden"
+source_modules = [
+    "quantlab_core",
+    "quantlab_engine",
+    "quantlab_client",
+]
+forbidden_modules = [
+    "quantlab_pareto_core",
+    "quantlab_pareto",
+]

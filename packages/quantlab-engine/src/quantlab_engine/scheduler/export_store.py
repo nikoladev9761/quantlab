@@ -1,0 +1,374 @@
+"""Crash-safe LocalExportStore implementing Atomic /export Staging + GateKernel verification (§4.2, §5.1)."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import os
+import secrets
+import shutil
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+from quantlab_core.gate_kernel import verify_publish_allowed
+from quantlab_core.ir import (
+    ExamItemRecord,
+    GateIntegrityError,
+    GatePolicy,
+    ModelTopology,
+    PerItemOutcome,
+    RecipeIR,
+    Report,
+    RuntimeCheckResult,
+    SealedArtifact,
+)
+from quantlab_core.licenses import detect_model_license, propagate_license_and_notices
+from quantlab_core.ports import ArtifactStore, QuantCodec, RawCandidateHandle, StageContext
+from quantlab_core.report import (
+    build_reproduce_command,
+    render_model_card,
+    render_report_markdown,
+    render_reproduce_markdown,
+)
+
+from quantlab_engine.codecs.base_helpers import os_replace_with_retry, sha256_file_dontneed
+
+_CROCKFORD_B32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+_LAST_ULID_MS = 0
+_LAST_ULID_RAND = 0
+
+
+def generate_ulid() -> str:
+    """Generate a 26-character monotonic Crockford Base32 ULID using stdlib only."""
+    global _LAST_ULID_MS, _LAST_ULID_RAND
+    now_ms = int(time.time() * 1000)
+    if now_ms <= _LAST_ULID_MS:
+        _LAST_ULID_RAND += 1
+        rand80 = _LAST_ULID_RAND & ((1 << 80) - 1)
+    else:
+        _LAST_ULID_MS = now_ms
+        rand80 = secrets.randbits(80)
+        _LAST_ULID_RAND = rand80
+
+    val = (now_ms << 80) | rand80
+    chars = ["0"] * 26
+    for idx in range(25, -1, -1):
+        chars[idx] = _CROCKFORD_B32[val & 0x1F]
+        val >>= 5
+    return "".join(chars)
+
+
+def atomic_write_text_with_retry(dest_path: Path, text: str) -> None:
+    """Write text to .part -> flush -> fsync -> os_replace_with_retry (§4.2)."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    part_path = dest_path.with_name(f".{dest_path.name}.{generate_ulid()}.part")
+    try:
+        with part_path.open("w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os_replace_with_retry(part_path, dest_path)
+    finally:
+        part_path.unlink(missing_ok=True)
+
+
+def verify_sealed_artifact_dir(
+    artifact_dir: Path,
+    *,
+    check_hashes: bool = False,
+) -> dict[str, Any] | None:
+    """Validate ARTIFACT_VERIFIED.json and listed artifact files; return manifest or None."""
+    verified_path = artifact_dir / "ARTIFACT_VERIFIED.json"
+    if not verified_path.is_file():
+        return None
+    try:
+        manifest = json.loads(verified_path.read_text(encoding="utf-8"))
+        file_sha = manifest.get("file_sha256")
+        if not isinstance(file_sha, dict) or not file_sha:
+            return None
+        for rel, expected in file_sha.items():
+            fp = artifact_dir / str(rel)
+            if not fp.is_file():
+                return None
+            if check_hashes and sha256_file_dontneed(fp) != expected:
+                return None
+        if not (artifact_dir / "report.json").is_file():
+            return None
+        return dict(manifest)
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def purge_unsealed_staging(root_dir: Path) -> list[Path]:
+    """Delete unsealed .staging-* dirs, orphan .part files, and incomplete artifact dirs (§4.2, §9.1)."""
+    purged: list[Path] = []
+    if not root_dir.exists():
+        return purged
+
+    # 1. Purge all unsealed .staging-* directories
+    for entry in sorted(root_dir.rglob(".staging-*")):
+        if entry.is_dir() and not (entry / "ARTIFACT_VERIFIED.json").is_file():
+            shutil.rmtree(entry, ignore_errors=True)
+            purged.append(entry)
+
+    # 2. Purge incomplete non-hidden artifact dirs lacking ARTIFACT_VERIFIED.json
+    #    (protects against kill -9 after os_replace but before ARTIFACT_VERIFIED.json seal)
+    for child in sorted(root_dir.iterdir()):
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        if (child / "ARTIFACT_VERIFIED.json").is_file():
+            continue
+        has_artifact_markers = (
+            (child / "report.json").exists()
+            or any(child.glob("*.part"))
+            or any(child.glob("*.safetensors"))
+            or any(child.glob("*.gguf"))
+        )
+        if has_artifact_markers:
+            shutil.rmtree(child, ignore_errors=True)
+            purged.append(child)
+
+    # 3. Purge stray .part files directly under root_dir (e.g. interrupted ledger/manifest writes)
+    for part in sorted(root_dir.glob("*.part")):
+        if part.is_file():
+            part.unlink(missing_ok=True)
+            purged.append(part)
+
+    return purged
+
+
+def write_distilled_items_gz(
+    dest_path: Path,
+    items_by_task: Mapping[str, Sequence[PerItemOutcome]],
+) -> str:
+    """Persist distilled uint8 correctness records to items/candidate.jsonl.gz (~180 KB)."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest_path.with_suffix(".gz.part")
+    with gzip.open(tmp_path, "wt", encoding="utf-8") as gz:
+        for task_id in sorted(items_by_task.keys()):
+            for it in items_by_task[task_id]:
+                gz.write(
+                    json.dumps(
+                        {
+                            "t": it.task_id,
+                            "d": int(it.doc_id),
+                            "h": it.prompt_sha256_64,
+                            "c": int(it.correct),
+                            "p": float(it.chance),
+                            "s": it.stratum,
+                        },
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                )
+    os_replace_with_retry(tmp_path, dest_path)
+    return sha256_file_dontneed(dest_path)
+
+
+def load_distilled_items_gz(path: Path) -> dict[str, list[ExamItemRecord]]:
+    """Load distilled items/candidate.jsonl.gz for 0-cost ArtifactExamTarget reuse (§5.1)."""
+    out: dict[str, list[ExamItemRecord]] = {}
+    if not path.exists():
+        return out
+    with gzip.open(path, "rt", encoding="utf-8") as gz:
+        for line in gz:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            rec = ExamItemRecord(
+                task_id=str(row["t"]),
+                doc_id=int(row["d"]),
+                prompt_sha256_64=str(row["h"]),
+                correct=int(row["c"]),
+                chance=float(row.get("p", 0.25)),
+                stratum=str(row.get("s", "default")),
+            )
+            out.setdefault(rec.task_id, []).append(rec)
+    return out
+
+
+class LocalExportStore(ArtifactStore):
+    """Writes verified artifacts once into /export/<job>/<artifact> via .staging-<ulid>."""
+
+    def __init__(self, export_root: Path) -> None:
+        self.export_root = export_root
+
+    def publish(
+        self,
+        *,
+        job_id: str,
+        artifact_id: str,
+        topology: ModelTopology,
+        codec: QuantCodec,
+        candidate: RawCandidateHandle,
+        recipe: RecipeIR,
+        gate_policy: GatePolicy,
+        alpha_used: float,
+        baseline_items: Mapping[str, Sequence[PerItemOutcome]],
+        candidate_items: Mapping[str, Sequence[PerItemOutcome]],
+        suite_tasks: Sequence[str],
+        ctx: StageContext,
+        runtime_check: RuntimeCheckResult | None = None,
+        runtime_check_fn: Callable[[Path], RuntimeCheckResult] | None = None,
+        report_extra: dict[str, Any] | None = None,
+    ) -> tuple[SealedArtifact, Report]:
+        job_dir = self.export_root / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        purge_unsealed_staging(job_dir)
+
+        # Invariant 1: Independent GateKernel + >=4-bit + full-suite verification BEFORE any disk write
+        decision = verify_publish_allowed(
+            recipe=recipe,
+            policy=gate_policy,
+            alpha_used=alpha_used,
+            baseline_items=baseline_items,
+            candidate_items=candidate_items,
+            suite_tasks=suite_tasks,
+        )
+
+        staging_dir = job_dir / f".staging-{generate_ulid()}"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        final_dir = job_dir / artifact_id
+
+        try:
+            # 1. Materialize weights cleanly into staging_dir (raises GateIntegrityError on drift)
+            written_paths = codec.persist_artifact(candidate, staging_dir, ctx)
+            _ = written_paths
+
+            # 1b. Enforce runtime verification BEFORE sealing report.json / ARTIFACT_VERIFIED.json (F-09)
+            eff_runtime_check = runtime_check
+            if eff_runtime_check is None and runtime_check_fn is not None:
+                eff_runtime_check = runtime_check_fn(staging_dir)
+            if eff_runtime_check is not None and not eff_runtime_check.passed:
+                raise GateIntegrityError(
+                    f"Runtime verification failed: {eff_runtime_check.metric_name}={eff_runtime_check.value} "
+                    f"({eff_runtime_check.details})"
+                )
+            if eff_runtime_check is None and runtime_check_fn is not None and not gate_policy.test_mode:
+                raise GateIntegrityError(
+                    "Runtime verification is required before publishing production artifacts"
+                )
+
+            # 2. Distill candidate per-item logs into items/candidate.jsonl.gz
+            items_gz_path = staging_dir / "items" / "candidate.jsonl.gz"
+            write_distilled_items_gz(items_gz_path, candidate_items)
+
+            # 3. Compute sorted SHA-256 manifest for all artifact files inside staging_dir
+            file_sha256: dict[str, str] = {}
+            total_bytes = 0
+            for fp in sorted(staging_dir.rglob("*")):
+                if fp.is_file() and fp.name not in (
+                    "report.json",
+                    "report.md",
+                    "REPRODUCE.md",
+                    "ARTIFACT_VERIFIED.json",
+                ):
+                    rel = fp.relative_to(staging_dir).as_posix()
+                    file_sha256[rel] = sha256_file_dontneed(fp)
+                    total_bytes += fp.stat().st_size
+
+            suite_name = str((report_extra or {}).get("suite", "core-v2"))
+            repro_cmd = build_reproduce_command(
+                model_source=topology.source_path,
+                artifact_dir=str(final_dir),
+                codec_id=codec.codec_id,
+                suite=suite_name,
+            )
+
+            report = Report(
+                job_id=job_id,
+                artifact_id=artifact_id,
+                model_id=topology.model_id,
+                model_fingerprint=topology.behavior_fingerprint,
+                codec_id=codec.codec_id,
+                variant_id=recipe.variant_id,
+                recipe_summary={
+                    "global_defaults": recipe.global_defaults,
+                    "tensor_count": len(recipe.tensor_assignments),
+                    "transform": asdict(recipe.transform) if recipe.transform else None,
+                    "calibration": asdict(recipe.calibration) if recipe.calibration else None,
+                    "rationale": recipe.rationale,
+                },
+                user_topics=tuple(gate_policy.user_topics),  # type: ignore[arg-type]
+                gate_policy=asdict(gate_policy),
+                gate_decision=asdict(decision),
+                artifact_bytes=total_bytes,
+                file_sha256=file_sha256,
+                runtime_check=asdict(eff_runtime_check) if eff_runtime_check else None,
+                eval_mode="hf-ref-v2",
+                attestation_scope="local_self_reported",
+                reproduce_cmd=repro_cmd,
+            ).with_digest()
+
+            atomic_write_text_with_retry(
+                staging_dir / "report.json",
+                json.dumps(asdict(report), indent=2, sort_keys=True),
+            )
+            atomic_write_text_with_retry(
+                staging_dir / "report.md",
+                render_report_markdown(report),
+            )
+            atomic_write_text_with_retry(
+                staging_dir / "REPRODUCE.md",
+                render_reproduce_markdown(
+                    job_id=job_id,
+                    artifact_id=artifact_id,
+                    model_id=topology.model_id,
+                    model_source=topology.source_path,
+                    artifact_dir=str(final_dir),
+                    codec_id=codec.codec_id,
+                    variant_id=recipe.variant_id,
+                    suite=suite_name,
+                    reproduce_cmd=repro_cmd,
+                ),
+            )
+            src_dir = Path(topology.source_path)
+            lic_info = detect_model_license(src_dir)
+            propagate_license_and_notices(src_dir, staging_dir, include_lgpl_qt_notice=False)
+            atomic_write_text_with_retry(
+                staging_dir / "MODEL_CARD.md",
+                render_model_card(report, license_spdx=lic_info.spdx_id),
+            )
+
+            # 4. Atomic staging rename with Defender backoff, then fsync seal ARTIFACT_VERIFIED.json LAST
+            if final_dir.exists():
+                shutil.rmtree(final_dir, ignore_errors=True)
+            os_replace_with_retry(staging_dir, final_dir)
+            verified_path = final_dir / "ARTIFACT_VERIFIED.json"
+            verified_payload = {
+                "job_id": job_id,
+                "artifact_id": artifact_id,
+                "codec_id": codec.codec_id,
+                "variant_id": recipe.variant_id,
+                "report_sha256": report.report_sha256,
+                "total_bytes": total_bytes,
+                "file_sha256": file_sha256,
+            }
+            atomic_write_text_with_retry(
+                verified_path,
+                json.dumps(verified_payload, indent=2, sort_keys=True),
+            )
+
+            return (
+                SealedArtifact(
+                    artifact_id=artifact_id,
+                    job_id=job_id,
+                    codec_id=codec.codec_id,
+                    variant_id=recipe.variant_id,
+                    artifact_dir=str(final_dir),
+                    total_bytes=total_bytes,
+                    file_sha256=file_sha256,
+                    gate_decision=decision,
+                    report_path=str(final_dir / "report.json"),
+                    reproduce_path=str(final_dir / "REPRODUCE.md"),
+                    verified_manifest_path=str(verified_path),
+                ),
+                report,
+            )
+        except Exception:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise

@@ -1,0 +1,41 @@
+# Python & tooling caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.import_linter_cache/
+.hypothesis/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Build & packaging outputs
+build/
+dist/
+*.exe
+*.zip
+*.tar.gz
+
+# Model weights, datasets & local scratch
+models/
+outputs/
+*.gguf
+*.safetensors
+*.pt
+*.pth
+
+# Local secrets & environment files
+.env
+.env.*
+*.pem
+*.key
+public_keys.json
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

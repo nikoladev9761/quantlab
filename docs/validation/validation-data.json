@@ -1,0 +1,301 @@
+{
+  "compute_capability": "sm_120",
+  "empirical_05b": {
+    "codecs": [
+      {
+        "alpha_used": 0.003,
+        "artifact_bytes": 642434971,
+        "codec_id": "awq",
+        "has_model_card": true,
+        "has_verified_seal": true,
+        "lb_avg": 0.965926,
+        "ratio_avg": 0.992513,
+        "size_ratio_vs_bf16": 0.6502,
+        "variant_id": "W8",
+        "write_amplification": 1.0
+      },
+      {
+        "alpha_used": 0.026,
+        "artifact_bytes": 642447009,
+        "codec_id": "fp8",
+        "has_model_card": true,
+        "has_verified_seal": true,
+        "lb_avg": 0.988253,
+        "ratio_avg": 1.018814,
+        "size_ratio_vs_bf16": 0.6502,
+        "variant_id": "FP8_DYNAMIC",
+        "write_amplification": 1.0
+      },
+      {
+        "alpha_used": 0.007,
+        "artifact_bytes": 505745564,
+        "codec_id": "gguf",
+        "has_model_card": true,
+        "has_verified_seal": true,
+        "lb_avg": 0.969575,
+        "ratio_avg": 1.001769,
+        "size_ratio_vs_bf16": 0.5119,
+        "variant_id": "Q6_K+imatrix",
+        "write_amplification": 1.0
+      }
+    ],
+    "elapsed_s": 584.8,
+    "model_id": "Qwen/Qwen2.5-0.5B-Instruct",
+    "negative_controls": {
+      "gguf_q2_rejected": true,
+      "sub4_option_rejected": true,
+      "t_0995_no_pass_shipped_count": 0
+    },
+    "peak_vram_bytes": 2527068160,
+    "reproduce_audits": [
+      {
+        "codec_id": "awq",
+        "max_abs_delta": 0.0,
+        "report_immutable": true,
+        "reproduce_cmd": "quantlab eval-candidate --model /data/hf-cache/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775 --artifact /tmp/quantlab_m7_val_yozlw49w/export_05b/m7-val-05b/awq-W8 --codec awq --suite core-v2",
+        "seal_immutable": true,
+        "task_deltas": {
+          "arc_easy": 0.0,
+          "hellaswag": 0.0,
+          "mmlu_marketing": 0.0,
+          "winogrande": 0.0
+        },
+        "variant_id": "W8",
+        "within_0_1_pt": true
+      },
+      {
+        "codec_id": "fp8",
+        "max_abs_delta": 0.0,
+        "report_immutable": true,
+        "reproduce_cmd": "quantlab eval-candidate --model /data/hf-cache/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775 --artifact /tmp/quantlab_m7_val_yozlw49w/export_05b/m7-val-05b/fp8-FP8_DYNAMIC --codec fp8 --suite core-v2",
+        "seal_immutable": true,
+        "task_deltas": {
+          "arc_easy": 0.0,
+          "hellaswag": 0.0,
+          "mmlu_marketing": 0.0,
+          "winogrande": 0.0
+        },
+        "variant_id": "FP8_DYNAMIC",
+        "within_0_1_pt": true
+      },
+      {
+        "codec_id": "gguf",
+        "max_abs_delta": 0.0,
+        "report_immutable": true,
+        "reproduce_cmd": "quantlab eval-candidate --model /data/hf-cache/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775 --artifact /tmp/quantlab_m7_val_yozlw49w/export_05b/m7-val-05b/gguf-Q6_K_imatrix --codec gguf --suite core-v2",
+        "seal_immutable": true,
+        "task_deltas": {
+          "arc_easy": 0.0,
+          "hellaswag": 0.0,
+          "mmlu_marketing": 0.0,
+          "winogrande": 0.0
+        },
+        "variant_id": "Q6_K+imatrix",
+        "within_0_1_pt": true
+      }
+    ],
+    "shm_leaked_bytes": 0,
+    "source_bytes": 988065536,
+    "v_use_bytes": 14025782068,
+    "verify_cert_audit": {
+      "local_self_reported_code": "local_self_reported",
+      "local_self_reported_exit_code": 1,
+      "server_attested_code": "ok",
+      "server_attested_exit_code": 0,
+      "tampered_1byte_code": "report_sha256_mismatch",
+      "tampered_1byte_exit_code": 1
+    },
+    "vram_within_v_use": true
+  },
+  "engine_version": "0.1.0",
+  "generated_at": "2026-12-04T02:03:34.511779+00:00",
+  "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+  "pareto_vs_ladder": [
+    {
+      "gpu_hour_budget_ratio": 0.5,
+      "label": "0.5B",
+      "ladder_k_gate": 4,
+      "ladder_variant": "Q4_K_M+imatrix",
+      "pareto_avg_bpw": 4.946,
+      "pareto_k_gate": 2,
+      "pareto_min_bpw": 4.5,
+      "pareto_variant": "pareto-mckp-4.95bpw",
+      "transform_kind": "smooth_scale"
+    },
+    {
+      "gpu_hour_budget_ratio": 0.5,
+      "label": "1.5B",
+      "ladder_k_gate": 4,
+      "ladder_variant": "Q4_K_M+imatrix",
+      "pareto_avg_bpw": 4.952,
+      "pareto_k_gate": 2,
+      "pareto_min_bpw": 4.85,
+      "pareto_variant": "pareto-mckp-4.95bpw",
+      "transform_kind": "smooth_scale"
+    },
+    {
+      "gpu_hour_budget_ratio": 0.5,
+      "label": "3B",
+      "ladder_k_gate": 4,
+      "ladder_variant": "Q4_K_M+imatrix",
+      "pareto_avg_bpw": 4.693,
+      "pareto_k_gate": 2,
+      "pareto_min_bpw": 4.5,
+      "pareto_variant": "pareto-mckp-4.70bpw",
+      "transform_kind": "smooth_scale"
+    },
+    {
+      "gpu_hour_budget_ratio": 0.5,
+      "label": "8B",
+      "ladder_k_gate": 4,
+      "ladder_variant": "Q4_K_M+imatrix",
+      "pareto_avg_bpw": 4.672,
+      "pareto_k_gate": 2,
+      "pareto_min_bpw": 4.5,
+      "pareto_variant": "pareto-mckp-4.70bpw",
+      "transform_kind": "smooth_scale"
+    },
+    {
+      "gpu_hour_budget_ratio": 0.5,
+      "label": "13B",
+      "ladder_k_gate": 4,
+      "ladder_variant": "Q4_K_M+imatrix",
+      "pareto_avg_bpw": 4.699,
+      "pareto_k_gate": 2,
+      "pareto_min_bpw": 4.5,
+      "pareto_variant": "pareto-mckp-4.70bpw",
+      "transform_kind": "smooth_scale"
+    },
+    {
+      "gpu_hour_budget_ratio": 0.5,
+      "label": "14B",
+      "ladder_k_gate": 4,
+      "ladder_variant": "Q4_K_M+imatrix",
+      "pareto_avg_bpw": 4.717,
+      "pareto_k_gate": 2,
+      "pareto_min_bpw": 4.5,
+      "pareto_variant": "pareto-mckp-4.70bpw",
+      "transform_kind": "smooth_scale"
+    },
+    {
+      "gpu_hour_budget_ratio": 0.5,
+      "label": "32B",
+      "ladder_k_gate": 4,
+      "ladder_variant": "Q4_K_M+imatrix",
+      "pareto_avg_bpw": 4.695,
+      "pareto_k_gate": 2,
+      "pareto_min_bpw": 4.5,
+      "pareto_variant": "pareto-mckp-4.70bpw",
+      "transform_kind": "smooth_scale"
+    }
+  ],
+  "scale_matrix": [
+    {
+      "awq_peak_ram_gib": 3.66,
+      "checkpoint_gib": 0.93,
+      "core_v2_point_min": 4.0,
+      "core_v2_window_width_min": 0.6,
+      "label": "0.5B",
+      "local_export_gib": 1.06,
+      "local_offload_fraction": 0.0,
+      "local_scratch_gib": 0.23,
+      "local_verdict": "green",
+      "param_count": 500000000,
+      "probe_b_h2d_gbps": 18.93,
+      "probe_f_eff_tflops": 83.67,
+      "server_g4_verdict": "green"
+    },
+    {
+      "awq_peak_ram_gib": 4.16,
+      "checkpoint_gib": 2.87,
+      "core_v2_point_min": 8.5,
+      "core_v2_window_width_min": 1.2,
+      "label": "1.5B",
+      "local_export_gib": 3.26,
+      "local_offload_fraction": 0.0,
+      "local_scratch_gib": 0.23,
+      "local_verdict": "green",
+      "param_count": 1540000000,
+      "probe_b_h2d_gbps": 22.85,
+      "probe_f_eff_tflops": 86.69,
+      "server_g4_verdict": "green"
+    },
+    {
+      "awq_peak_ram_gib": 4.79,
+      "checkpoint_gib": 5.76,
+      "core_v2_point_min": 16.2,
+      "core_v2_window_width_min": 2.3,
+      "label": "3B",
+      "local_export_gib": 6.53,
+      "local_offload_fraction": 0.0,
+      "local_scratch_gib": 0.23,
+      "local_verdict": "green",
+      "param_count": 3090000000,
+      "probe_b_h2d_gbps": 22.69,
+      "probe_f_eff_tflops": 84.2,
+      "server_g4_verdict": "green"
+    },
+    {
+      "awq_peak_ram_gib": 13.48,
+      "checkpoint_gib": 14.96,
+      "core_v2_point_min": 78.0,
+      "core_v2_window_width_min": 10.9,
+      "label": "8B",
+      "local_export_gib": 16.98,
+      "local_offload_fraction": 0.4324,
+      "local_scratch_gib": 0.23,
+      "local_verdict": "green",
+      "param_count": 8030000000,
+      "probe_b_h2d_gbps": 20.45,
+      "probe_f_eff_tflops": 88.54,
+      "server_g4_verdict": "green"
+    },
+    {
+      "awq_peak_ram_gib": 17.59,
+      "checkpoint_gib": 24.24,
+      "core_v2_point_min": 149.9,
+      "core_v2_window_width_min": 21.0,
+      "label": "13B",
+      "local_export_gib": 27.52,
+      "local_offload_fraction": 0.5763,
+      "local_scratch_gib": 0.23,
+      "local_verdict": "yellow",
+      "param_count": 13015000000,
+      "probe_b_h2d_gbps": 20.65,
+      "probe_f_eff_tflops": 89.58,
+      "server_g4_verdict": "green"
+    },
+    {
+      "awq_peak_ram_gib": 23.76,
+      "checkpoint_gib": 27.51,
+      "core_v2_point_min": 186.8,
+      "core_v2_window_width_min": 26.2,
+      "label": "14B",
+      "local_export_gib": 31.23,
+      "local_offload_fraction": 0.7074,
+      "local_scratch_gib": 0.23,
+      "local_verdict": "yellow",
+      "param_count": 14770000000,
+      "probe_b_h2d_gbps": 20.81,
+      "probe_f_eff_tflops": 88.05,
+      "server_g4_verdict": "green"
+    },
+    {
+      "awq_peak_ram_gib": 61.56,
+      "checkpoint_gib": 61.02,
+      "core_v2_point_min": 466.8,
+      "core_v2_window_width_min": 30.0,
+      "label": "32B",
+      "local_export_gib": 69.27,
+      "local_offload_fraction": 0.8681,
+      "local_scratch_gib": 0.23,
+      "local_verdict": "red",
+      "param_count": 32760000000,
+      "probe_b_h2d_gbps": 21.45,
+      "probe_f_eff_tflops": 88.47,
+      "server_g4_verdict": "green"
+    }
+  ],
+  "schema_version": "2.5",
+  "vram_total_gib": 15.89
+}

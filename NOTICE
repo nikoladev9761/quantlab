@@ -1,0 +1,10 @@
+QuantLab v2.5
+Copyright 2026 QuantLab Contributors
+
+This product includes software licensed under the Apache License, Version 2.0.
+
+Third-Party Notices:
+- PySide6 / Qt 6 (LGPL-3.0): Distributed dynamically in `--onedir` format so users
+  may inspect, replace, or relink Qt / PySide6 shared libraries. Mirrored source
+  archives (`lgpl-qt-pyside6-sources-<version>.tar.gz`) accompany every release.
+- llama.cpp / ggml (MIT): Used inside the `quantlab-worker` container image.

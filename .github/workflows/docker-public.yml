@@ -1,0 +1,72 @@
+name: Publish Public Worker Containers
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      push_images:
+        description: "Push built images to GHCR"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-public-images:
+    runs-on: ubuntu-latest
+    env:
+      REGISTRY: ghcr.io
+      IMAGE_PREFIX: ghcr.io/${{ github.repository_owner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR (native GITHUB_TOKEN, zero PATs)
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.push_images == true
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tag
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "tag=${GITHUB_REF_NAME#v}" >> "${GITHUB_OUTPUT}"
+            echo "should_push=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "tag=sha-${GITHUB_SHA::8}" >> "${GITHUB_OUTPUT}"
+            echo "should_push=${{ inputs.push_images }}" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Build quantlab-gpucheck
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/gpucheck.Dockerfile
+          push: ${{ steps.meta.outputs.should_push == 'true' }}
+          tags: |
+            ${{ env.IMAGE_PREFIX }}/quantlab-gpucheck:${{ steps.meta.outputs.tag }}
+            ${{ env.IMAGE_PREFIX }}/quantlab-gpucheck:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build quantlab-worker (C4a)
+        id: worker
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/worker.Dockerfile
+          push: ${{ steps.meta.outputs.should_push == 'true' }}
+          tags: |
+            ${{ env.IMAGE_PREFIX }}/quantlab-worker:${{ steps.meta.outputs.tag }}
+            ${{ env.IMAGE_PREFIX }}/quantlab-worker:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

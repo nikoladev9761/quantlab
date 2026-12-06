@@ -1,0 +1,18 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "quantlab-core"
+version = "0.1.0"
+description = "QuantLab v2.5 pure domain IR, hexagonal ports, gate kernel, and control kernels"
+requires-python = ">=3.12,<3.13"
+license = "Apache-2.0"
+dependencies = [
+    "pydantic>=2.9",
+    "numpy>=2.0",
+    "safetensors>=0.4",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/quantlab_core"]

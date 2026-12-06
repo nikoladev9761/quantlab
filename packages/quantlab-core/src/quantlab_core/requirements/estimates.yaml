@@ -1,0 +1,185 @@
+# QuantLab v2.5 5D Resource & Fixed-Schedule Time Calibration Constants (§3.4, §5.2, §6.1, §6.1b)
+schema_version: "2.5"
+
+memory:
+  vram_eval_base_gib: 1.40
+  vram_kv_act_base_gib: 0.80
+  vram_vocab_logit_factor_gib_per_token: 0.0000185
+  ram_eval_base_gib: 1.50
+  shm_dataset_gib: 0.25
+  ram_offload_overhead_factor: 0.12
+  ram_handle_headroom_gib: 1.80
+  ram_gsm8k_extra_gib: 0.85
+  profiler_ram_base_gib: 1.60
+  profiler_ram_layer_mult: 2.50
+  profiler_slab_gib: 1.20
+  profiler_kld_scratch_gib: 0.05
+
+codecs:
+  fp8:
+    bpw_effective: 8.80
+    quant_ram_base_gib: 2.00
+    quant_ram_param_gib_per_b: 0.16
+    quant_ram_layer_mult: 2.50
+    act_slab_gib: 0.00
+    quant_time_gb_per_s: 0.55
+    scratch_gib: 0.08
+    time_overhead_s: 8.0
+  gguf:
+    bpw_effective: 4.90
+    quant_ram_base_gib: 1.40
+    quant_ram_param_gib_per_b: 0.12
+    quant_ram_layer_mult: 2.50
+    act_slab_gib: 0.00
+    quant_time_gb_per_s: 0.25
+    scratch_gib: 0.05
+    time_overhead_s: 12.0
+  awq:
+    bpw_effective: 4.80
+    quant_ram_base_gib: 2.20
+    quant_ram_param_gib_per_b: 0.28
+    quant_ram_param_cap_gib: 2.30
+    quant_ram_layer_mult: 3.00
+    act_slab_gib: 1.20
+    awq_params_mb_per_b: 15.0
+    quant_time_s_per_b: 34.0
+    scratch_gib: 0.05
+    time_overhead_s: 15.0
+  nvfp4:
+    bpw_effective: 4.55
+    min_compute_capability: [12, 0]
+    quant_ram_base_gib: 2.00
+    quant_ram_param_gib_per_b: 0.16
+    quant_ram_layer_mult: 2.60
+    act_slab_gib: 0.00
+    quant_time_gb_per_s: 0.50
+    scratch_gib: 0.06
+    time_overhead_s: 10.0
+  default:
+    bpw_effective: 4.80
+    quant_ram_base_gib: 2.20
+    quant_ram_param_gib_per_b: 0.18
+    quant_ram_layer_mult: 3.00
+    act_slab_gib: 0.00
+    quant_time_gb_per_s: 0.20
+    scratch_gib: 0.10
+    time_overhead_s: 15.0
+
+profiler:
+  base_seconds: 25.0
+  seconds_per_billion_params: 34.0
+
+suites:
+  core-v2:
+    eval_overhead_s: 20.0
+    buckets:
+      - name: mmlu_single_token
+        n_fwd: 880
+        batch_size: 16
+        seq_len: 105
+      - name: arc_block_diag
+        n_fwd: 147
+        batch_size: 8
+        seq_len: 140
+      - name: hellaswag_block_diag
+        n_fwd: 783
+        batch_size: 12
+        seq_len: 90
+  extended-v2:
+    eval_overhead_s: 25.0
+    buckets:
+      - name: mmlu_single_token
+        n_fwd: 880
+        batch_size: 16
+        seq_len: 105
+      - name: arc_block_diag
+        n_fwd: 147
+        batch_size: 8
+        seq_len: 140
+      - name: hellaswag_block_diag
+        n_fwd: 783
+        batch_size: 12
+        seq_len: 90
+    gsm8k:
+      n_items: 1319
+      b_gen: 16
+      n_decode: 14900
+      prefill_n_fwd: 83
+      prefill_batch_size: 16
+      prefill_seq_len: 346
+      overhead_s: 35.0
+  dev-v2:
+    eval_overhead_s: 6.0
+    buckets:
+      - name: mmlu_single_token
+        n_fwd: 70
+        batch_size: 16
+        seq_len: 105
+      - name: arc_block_diag
+        n_fwd: 12
+        batch_size: 8
+        seq_len: 140
+      - name: hellaswag_block_diag
+        n_fwd: 63
+        batch_size: 12
+        seq_len: 90
+
+calibration_matrix:
+  - label: 0.5B
+    param_count: 500000000
+    hidden_size: 896
+    intermediate_size: 4864
+    vocab_size: 151936
+    num_hidden_layers: 24
+    expected_verdict_32gb_rtx5070ti: green
+    expected_awq_ram_max_gib: 5.0
+  - label: 1.5B
+    param_count: 1540000000
+    hidden_size: 1536
+    intermediate_size: 8960
+    vocab_size: 151936
+    num_hidden_layers: 28
+    expected_verdict_32gb_rtx5070ti: green
+    expected_awq_ram_max_gib: 6.0
+  - label: 3B
+    param_count: 3090000000
+    hidden_size: 2048
+    intermediate_size: 11008
+    vocab_size: 151936
+    num_hidden_layers: 36
+    expected_verdict_32gb_rtx5070ti: green
+    expected_awq_ram_max_gib: 6.5
+  - label: 8B
+    param_count: 8030000000
+    hidden_size: 4096
+    intermediate_size: 14336
+    vocab_size: 128256
+    num_hidden_layers: 32
+    expected_verdict_32gb_rtx5070ti: green
+    expected_awq_ram_max_gib: 8.5
+    expected_core_v2_minutes: 118.0
+  - label: 13B
+    param_count: 13015000000
+    hidden_size: 5120
+    intermediate_size: 13824
+    vocab_size: 32000
+    num_hidden_layers: 40
+    expected_verdict_32gb_rtx5070ti: yellow
+    expected_awq_ram_max_gib: 9.0
+    expected_core_v2_minutes: 221.0
+  - label: 14B
+    param_count: 14770000000
+    hidden_size: 5120
+    intermediate_size: 13824
+    vocab_size: 152064
+    num_hidden_layers: 48
+    expected_verdict_32gb_rtx5070ti: red
+    expected_awq_ram_max_gib: 9.5
+  - label: 32B
+    param_count: 32760000000
+    hidden_size: 5120
+    intermediate_size: 27648
+    vocab_size: 152064
+    num_hidden_layers: 64
+    expected_verdict_32gb_rtx5070ti: red
+    expected_verdict_g4_server: green

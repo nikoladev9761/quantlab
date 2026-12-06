@@ -1,0 +1,9 @@
+.git
+.venv
+**/__pycache__
+*.gguf
+*.safetensors
+models/
+outputs/
+.pytest_cache
+docs/

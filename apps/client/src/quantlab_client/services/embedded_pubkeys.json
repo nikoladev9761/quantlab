@@ -1,0 +1,7 @@
+{
+  "configured": false,
+  "license_pubkey_hex": "4bc83c16dc54ca3d2038bc767bed4a8b1296d01dd19ecba0b3fa8095bb852a7c",
+  "release_signing_pubkey_hex": "2045d6414c6fccbe536e9269f9658868be5df8c471502131bcdf321ff0bef82b",
+  "report_attestation_pubkey_hex": "160b65d18728098f01b1cc9f1d5992d40636efafbf2348d2e965973d42246542",
+  "report_key_id": "ql-report-unconfigured"
+}

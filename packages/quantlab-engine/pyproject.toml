@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "quantlab-engine"
+version = "0.1.0"
+description = "QuantLab v2.5 container execution engine, profiler, eval daemon, and vertical codecs"
+requires-python = ">=3.12,<3.13"
+license = "Apache-2.0"
+dependencies = [
+    "quantlab-core",
+]
+
+[project.optional-dependencies]
+worker = [
+    "transformers>=4.48",
+    "accelerate>=1.2",
+    "safetensors>=0.4",
+    "lm-eval>=0.4.7",
+    "llmcompressor>=0.5",
+    "compressed-tensors>=0.9",
+    "gguf>=0.14",
+    "sentencepiece>=0.2",
+    "protobuf>=5.0",
+    "cffi>=1.17",
+    "zstandard>=0.23",
+    "nvidia-ml-py>=12.560",
+    "psutil>=6.1",
+]
+
+[project.scripts]
+quantlab = "quantlab_engine.cli:main"
+
+[project.entry-points."quantlab.codecs"]
+fp8 = "quantlab_engine.codecs.fp8:FP8Codec"
+gguf = "quantlab_engine.codecs.gguf:GGUFCodec"
+awq = "quantlab_engine.codecs.awq:AWQCodec"
+nvfp4 = "quantlab_engine.codecs.nvfp4:NVFP4Codec"
+
+[tool.uv.sources]
+quantlab-core = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/quantlab_engine"]

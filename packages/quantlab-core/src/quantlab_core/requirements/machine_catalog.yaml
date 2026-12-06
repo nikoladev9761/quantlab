@@ -1,0 +1,65 @@
+# QuantLab v2.5 Hardware Machine Catalog (§6.1, §6.1b)
+schema_version: "2.5"
+
+defaults:
+  default_f_eff_tflops: 30.0
+  b_vram_gbps: 500.0
+  b_h2d_gbps_wsl2: 12.0
+  b_h2d_gbps_linux: 22.0
+  alpha_ov: 0.80
+
+machines:
+  rtx_5070_ti_16gb:
+    match_tokens: ["5070 ti", "rtx 5070 ti"]
+    vram_gb: 16
+    peak_bf16_tflops: 87.9
+    default_f_eff_tflops: 42.0
+    b_vram_gbps: 896.0
+    b_h2d_gbps_wsl2: 12.0
+    b_h2d_gbps_linux: 22.0
+    alpha_ov: 0.80
+  rtx_5090_32gb:
+    match_tokens: ["5090"]
+    vram_gb: 32
+    peak_bf16_tflops: 209.5
+    default_f_eff_tflops: 110.0
+    b_vram_gbps: 1792.0
+    b_h2d_gbps_wsl2: 14.0
+    b_h2d_gbps_linux: 26.0
+    alpha_ov: 0.78
+  rtx_4090_24gb:
+    match_tokens: ["4090"]
+    vram_gb: 24
+    peak_bf16_tflops: 165.2
+    default_f_eff_tflops: 82.0
+    b_vram_gbps: 1008.0
+    b_h2d_gbps_wsl2: 12.0
+    b_h2d_gbps_linux: 22.0
+    alpha_ov: 0.80
+  rtx_3090_24gb:
+    match_tokens: ["3090"]
+    vram_gb: 24
+    peak_bf16_tflops: 71.0
+    default_f_eff_tflops: 36.0
+    b_vram_gbps: 936.0
+    b_h2d_gbps_wsl2: 11.0
+    b_h2d_gbps_linux: 20.0
+    alpha_ov: 0.82
+  gcp_l4_g2_standard_12:
+    match_tokens: ["nvidia l4", "tesla l4", "l4"]
+    vram_gb: 24
+    peak_bf16_tflops: 121.0
+    default_f_eff_tflops: 58.0
+    b_vram_gbps: 300.0
+    b_h2d_gbps_wsl2: 24.0
+    b_h2d_gbps_linux: 24.0
+    alpha_ov: 0.75
+  gcp_g4_standard_48:
+    match_tokens: ["rtx pro 6000", "blackwell server", "g4"]
+    vram_gb: 96
+    peak_bf16_tflops: 220.0
+    default_f_eff_tflops: 125.0
+    b_vram_gbps: 1600.0
+    b_h2d_gbps_wsl2: 32.0
+    b_h2d_gbps_linux: 32.0
+    alpha_ov: 0.75

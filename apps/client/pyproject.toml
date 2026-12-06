@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "quantlab-client"
+version = "0.1.0"
+description = "QuantLab v2.5 PySide6 desktop client"
+requires-python = ">=3.12,<3.13"
+license = "Apache-2.0"
+dependencies = [
+    "quantlab-core",
+]
+
+[project.optional-dependencies]
+gui = [
+    "PySide6>=6.8",
+    "httpx>=0.28",
+    "keyring>=25.5",
+    "nvidia-ml-py>=12.560",
+    "psutil>=6.1",
+    "huggingface_hub>=0.27",
+    "cryptography>=43.0",
+]
+
+[project.scripts]
+quantlab-gui = "quantlab_client.app:main"
+
+[tool.uv.sources]
+quantlab-core = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/quantlab_client"]

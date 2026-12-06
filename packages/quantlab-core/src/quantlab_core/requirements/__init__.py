@@ -1,0 +1,51 @@
+"""5D hardware VerdictPlanner, §6.3 host RAM policy, and §6.1b precision time model."""
+
+from quantlab_core.requirements.planner import (
+    EvalFootprint,
+    VerdictPlanner,
+    choose_planned_handle_mode,
+    compute_effective_host_ram_bytes,
+    compute_eval_footprint,
+    compute_host_reserve_bytes,
+    compute_recommended_wsl_memory_bytes,
+    compute_recommended_wsl_processors,
+    default_recipe_for_codec,
+    estimate_codec_stage_costs,
+    render_recommended_wslconfig,
+)
+from quantlab_core.requirements.time_model import (
+    ConditionalTimeAddons,
+    EwmaTimeCalibrator,
+    GeometryProbeResult,
+    ScheduleBucket,
+    TimeEstimate,
+    estimate_codec_quantize_seconds,
+    estimate_eval_pass_seconds,
+    estimate_job_time,
+    geometry_probe_cache_key,
+    lookup_machine_defaults,
+)
+
+__all__ = [
+    "ConditionalTimeAddons",
+    "EvalFootprint",
+    "EwmaTimeCalibrator",
+    "GeometryProbeResult",
+    "ScheduleBucket",
+    "TimeEstimate",
+    "VerdictPlanner",
+    "choose_planned_handle_mode",
+    "compute_effective_host_ram_bytes",
+    "compute_eval_footprint",
+    "compute_host_reserve_bytes",
+    "compute_recommended_wsl_memory_bytes",
+    "compute_recommended_wsl_processors",
+    "default_recipe_for_codec",
+    "estimate_codec_quantize_seconds",
+    "estimate_codec_stage_costs",
+    "estimate_eval_pass_seconds",
+    "estimate_job_time",
+    "geometry_probe_cache_key",
+    "lookup_machine_defaults",
+    "render_recommended_wslconfig",
+]

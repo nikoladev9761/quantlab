@@ -1,0 +1,402 @@
+"""JSONL v2 stdio worker loop (`quantlab serve-job`) supporting exam, optimize, cancel & host_status (§8)."""
+
+from __future__ import annotations
+
+import queue
+import shutil
+import sys
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import asdict
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, TextIO
+
+from quantlab_core.inspect import inspect_model_dir
+from quantlab_core.ir import ArtifactExamTarget, GatePolicy, JobSpec, PersistenceProfile
+from quantlab_core.protocol import (
+    CancelJobRequest,
+    ErrorEvent,
+    ExamFinishedEvent,
+    ExamStartedEvent,
+    HelloAckEvent,
+    HelloRequest,
+    HostStatusEvent,
+    HostStatusUpdate,
+    JobFinishedEvent,
+    ProtocolError,
+    RunExamRequest,
+    ShutdownRequest,
+    StartJobRequest,
+    decode_client_message,
+    encode_message,
+    parse_exam_target_and_spec,
+)
+
+from quantlab_engine import __version__
+from quantlab_engine.scheduler.cancel import CancelToken
+from quantlab_engine.scheduler.stage_proc import E_DISK_LOW, E_TOOL_FAILED, classify_stage_exception
+
+if TYPE_CHECKING:
+    from quantlab_engine.eval_daemon import ExamRunner
+    from quantlab_engine.scheduler.dag_runner import PipelineRunner
+
+MIN_SAFE_DISK_FREE_BYTES = 5 * 1024**3
+
+
+class StdioJobServer:
+    """Line-delimited JSONL v2 worker server over stdin/stdout."""
+
+    def __init__(
+        self,
+        *,
+        stdin: TextIO | None = None,
+        stdout: TextIO | None = None,
+        export_root: Path = Path("/export"),
+        scratch_root: Path = Path("/data"),
+        host_status_interval_s: float = 30.0,
+        runner_factory: Callable[[], PipelineRunner] | None = None,
+        exam_runner_factory: Callable[[PipelineRunner], ExamRunner] | None = None,
+    ) -> None:
+        self._stdin = stdin if stdin is not None else sys.stdin
+        self._proto_out = stdout if stdout is not None else sys.stdout
+        self._redirect_stdout = stdout is None
+        self.export_root = export_root
+        self.scratch_root = scratch_root
+        self.host_status_interval_s = max(0.05, float(host_status_interval_s))
+        self._runner_factory = runner_factory or self._default_runner_factory
+        self._exam_runner_factory = exam_runner_factory or self._default_exam_runner_factory
+
+        self._write_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._work_queue: queue.Queue[StartJobRequest | RunExamRequest | None] = queue.Queue()
+        self._shutdown = threading.Event()
+        self._active_job_id: str | None = None
+        self._active_cancel: CancelToken | None = None
+        self._runner: PipelineRunner | None = None
+        self._last_host_export_free: int | None = None
+        self._last_host_scratch_free: int | None = None
+        self._last_host_ram_available: int | None = None
+
+    def _live_host_status_snapshot(self) -> dict[str, int] | None:
+        with self._state_lock:
+            if (
+                self._last_host_ram_available is None
+                and self._last_host_export_free is None
+                and self._last_host_scratch_free is None
+            ):
+                return None
+            out: dict[str, int] = {}
+            if self._last_host_ram_available is not None:
+                out["ram_available_bytes"] = self._last_host_ram_available
+            if self._last_host_export_free is not None:
+                out["export_disk_free_bytes"] = self._last_host_export_free
+            if self._last_host_scratch_free is not None:
+                out["scratch_disk_free_bytes"] = self._last_host_scratch_free
+            return out
+
+    def _default_runner_factory(self) -> PipelineRunner:
+        from quantlab_engine.scheduler.dag_runner import PipelineRunner
+
+        return PipelineRunner(
+            export_root=self.export_root,
+            scratch_root=self.scratch_root,
+            live_host_status=self._live_host_status_snapshot,
+        )
+
+    @staticmethod
+    def _default_exam_runner_factory(runner: PipelineRunner) -> ExamRunner:
+        from quantlab_engine.eval_daemon import ExamRunner
+
+        return ExamRunner(runner.daemon, baseline_cache=runner.baseline_cache)
+
+    def _emit(self, event: Any) -> None:
+        line = encode_message(event)
+        with self._write_lock:
+            self._proto_out.write(line)
+            self._proto_out.flush()
+
+    def _get_runner(self) -> PipelineRunner:
+        if self._runner is None:
+            self._runner = self._runner_factory()
+        return self._runner
+
+    def _probe_disk_and_ram(self) -> tuple[int, int, int]:
+        exp_path = self.export_root if self.export_root.exists() else Path.cwd()
+        scr_path = self.scratch_root if self.scratch_root.exists() else Path.cwd()
+        exp_free = int(shutil.disk_usage(exp_path).free)
+        scr_free = int(shutil.disk_usage(scr_path).free)
+        if self._last_host_export_free is not None:
+            exp_free = self._last_host_export_free
+        if self._last_host_scratch_free is not None:
+            scr_free = self._last_host_scratch_free
+        try:
+            import psutil
+
+            ram_avail = int(psutil.virtual_memory().available)
+        except ImportError:
+            ram_avail = 0
+        return exp_free, scr_free, ram_avail
+
+    def _emit_host_status(self) -> None:
+        exp_free, scr_free, ram_avail = self._probe_disk_and_ram()
+        vram_used = 0
+        shm_used = 0
+        try:
+            from quantlab_engine.eval_daemon.shm_dataset import total_shm_quantlab_bytes
+
+            shm_used = int(total_shm_quantlab_bytes())
+        except (ImportError, OSError):
+            shm_used = 0
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                vram_used = int(torch.cuda.memory_allocated(0))
+        except (ImportError, RuntimeError):
+            vram_used = 0
+        self._emit(
+            HostStatusEvent(
+                export_disk_free_bytes=exp_free,
+                scratch_disk_free_bytes=scr_free,
+                ram_available_bytes=ram_avail,
+                shm_used_bytes=shm_used,
+                vram_used_bytes=vram_used,
+                timestamp_s=round(time.time(), 3),
+            )
+        )
+
+    def _host_status_loop(self) -> None:
+        while not self._shutdown.wait(self.host_status_interval_s):
+            try:
+                self._emit_host_status()
+            except (OSError, RuntimeError, ValueError):
+                break
+
+    def _reader_loop(self) -> None:
+        try:
+            for raw_line in self._stdin:
+                if self._shutdown.is_set():
+                    break
+                if not raw_line.strip():
+                    continue
+                try:
+                    msg = decode_client_message(raw_line)
+                except ProtocolError as exc:
+                    self._emit(ErrorEvent(code="E_PROTOCOL", message=str(exc), fatal=False))
+                    continue
+
+                if isinstance(msg, HelloRequest):
+                    runner = self._get_runner()
+                    exp_free, scr_free, ram_avail = self._probe_disk_and_ram()
+                    self._emit(
+                        HelloAckEvent(
+                            engine_version=__version__,
+                            export_disk_free_bytes=exp_free,
+                            scratch_disk_free_bytes=scr_free,
+                            ram_available_bytes=ram_avail,
+                            gpu_name=runner.hardware.gpu_name,
+                            numerics_key=runner.hardware.numerics_key,
+                        )
+                    )
+                elif isinstance(msg, HostStatusUpdate):
+                    with self._state_lock:
+                        self._last_host_export_free = msg.export_disk_free_bytes
+                        self._last_host_scratch_free = msg.scratch_disk_free_bytes
+                        self._last_host_ram_available = msg.ram_available_bytes
+                    if (
+                        msg.export_disk_free_bytes < MIN_SAFE_DISK_FREE_BYTES
+                        or msg.scratch_disk_free_bytes < MIN_SAFE_DISK_FREE_BYTES
+                    ):
+                        with self._state_lock:
+                            active_id = self._active_job_id
+                            tok = self._active_cancel
+                        if tok is not None:
+                            self._emit(
+                                ErrorEvent(
+                                    code=E_DISK_LOW,
+                                    message="Host disk free space dropped below 5 GiB safety floor; cancelling job.",
+                                    job_id=active_id,
+                                    fatal=False,
+                                )
+                            )
+                            tok.cancel("disk_low")
+                elif isinstance(msg, CancelJobRequest):
+                    with self._state_lock:
+                        tok = self._active_cancel if self._active_job_id == msg.job_id else None
+                    if tok is not None:
+                        tok.cancel(msg.reason)
+                elif isinstance(msg, ShutdownRequest):
+                    with self._state_lock:
+                        tok = self._active_cancel
+                    if tok is not None:
+                        tok.cancel("shutdown")
+                    self._shutdown.set()
+                    self._work_queue.put(None)
+                    break
+                elif isinstance(msg, (StartJobRequest, RunExamRequest)):
+                    self._work_queue.put(msg)
+        finally:
+            self._shutdown.set()
+            self._work_queue.put(None)
+
+    def _handle_start_job(self, req: StartJobRequest) -> None:
+        t0 = time.monotonic()
+        runner = self._get_runner()
+        cancel_tok = CancelToken()
+        with self._state_lock:
+            self._active_job_id = req.job_id
+            self._active_cancel = cancel_tok
+        try:
+            persistence = PersistenceProfile(req.persistence)
+            job = JobSpec(
+                job_id=req.job_id,
+                model_source=req.model_source,
+                codecs=tuple(req.codecs),
+                persistence=persistence,
+                suite=req.suite,
+                pre_exam_id=req.pre_exam_id,
+                test_mode=req.test_mode,
+                publish=req.publish,
+                out_dir=req.out_dir,
+                extra=dict(req.extra),
+            )
+            policy = GatePolicy(
+                threshold_avg=req.threshold_avg,
+                floor_task=req.floor_task,
+                familywise_confidence=req.familywise_confidence,
+                user_topics=tuple(req.user_topics),
+                test_mode=req.test_mode,
+                publish=req.publish,
+            )
+            res = runner.run_job(
+                job,
+                policy,
+                limit_per_task=req.limit_per_task,
+                resume=req.resume,
+                cancel_token=cancel_tok,
+                event_callback=self._emit,
+                run_probe=req.run_probe,
+            )
+            self._emit(
+                JobFinishedEvent(
+                    job_id=req.job_id,
+                    status=res.status,  # type: ignore[arg-type]
+                    sealed_artifacts=[asdict(a) for a in res.sealed_artifacts],
+                    track_errors=res.track_errors,
+                    elapsed_seconds=round(time.monotonic() - t0, 3),
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - worker stdio RPC isolation boundary
+            err_code = classify_stage_exception(exc)
+            self._emit(
+                ErrorEvent(
+                    code=err_code,
+                    message=str(exc),
+                    job_id=req.job_id,
+                    fatal=False,
+                )
+            )
+            self._emit(
+                JobFinishedEvent(
+                    job_id=req.job_id,
+                    status="CANCELLED" if cancel_tok.is_cancelled else "FAILED",
+                    sealed_artifacts=[],
+                    track_errors={"job": f"{err_code}: {exc}"},
+                    elapsed_seconds=round(time.monotonic() - t0, 3),
+                )
+            )
+        finally:
+            with self._state_lock:
+                self._active_job_id = None
+                self._active_cancel = None
+
+    def _handle_run_exam(self, req: RunExamRequest) -> None:
+        try:
+            target, spec = parse_exam_target_and_spec(req.target, req.spec)
+            self._emit(
+                ExamStartedEvent(
+                    request_id=req.request_id,
+                    target_kind=target.kind,
+                    selected_topics=list(spec.selected_topics),
+                    suite_mode=spec.suite_mode,
+                )
+            )
+            runner = self._get_runner()
+            exam_runner = self._exam_runner_factory(runner)
+            topo = inspect_model_dir(Path(req.model_source))
+            codec = None
+            if isinstance(target, ArtifactExamTarget):
+                codec = runner.codecs.get(target.codec_id)
+                if codec is None:
+                    from quantlab_engine.scheduler.dag_runner import CODEC_REGISTRY
+
+                    codec = CODEC_REGISTRY.get(target.codec_id)
+            card = exam_runner.run_exam(
+                target=target,
+                spec=spec,
+                model_source=req.model_source,
+                topo=topo,
+                codec=codec,
+                dev_limit=req.dev_limit or 50,
+            )
+            self._emit(
+                ExamFinishedEvent(
+                    request_id=req.request_id,
+                    report_card=asdict(card),
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - worker stdio RPC isolation boundary
+            self._emit(
+                ErrorEvent(
+                    code=E_TOOL_FAILED,
+                    message=f"Exam failed: {exc}",
+                    job_id=req.request_id,
+                    fatal=False,
+                )
+            )
+
+    def serve(self) -> int:
+        """Run the blocking JSONL v2 stdio worker loop until EOF or ShutdownRequest."""
+        orig_stdout = sys.stdout
+        if self._redirect_stdout:
+            sys.stdout = sys.stderr
+
+        reader = threading.Thread(target=self._reader_loop, daemon=True, name="ql-stdio-reader")
+        hb = threading.Thread(target=self._host_status_loop, daemon=True, name="ql-host-status")
+        reader.start()
+        hb.start()
+        try:
+            while True:
+                item = self._work_queue.get()
+                if item is None:
+                    break
+                if isinstance(item, StartJobRequest):
+                    self._handle_start_job(item)
+                elif isinstance(item, RunExamRequest):
+                    self._handle_run_exam(item)
+        finally:
+            self._shutdown.set()
+            reader.join(timeout=1.0)
+            hb.join(timeout=1.0)
+            if self._redirect_stdout:
+                sys.stdout = orig_stdout
+        return 0
+
+
+def serve_stdio(
+    *,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+    export_root: Path = Path("/export"),
+    scratch_root: Path = Path("/data"),
+    host_status_interval_s: float = 30.0,
+) -> int:
+    """Convenience entrypoint for `quantlab serve-job`."""
+    return StdioJobServer(
+        stdin=stdin,
+        stdout=stdout,
+        export_root=export_root,
+        scratch_root=scratch_root,
+        host_status_interval_s=host_status_interval_s,
+    ).serve()

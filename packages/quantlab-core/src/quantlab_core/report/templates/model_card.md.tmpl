@@ -1,0 +1,42 @@
+---
+base_model: $model_id
+license: $license_spdx
+tags:
+- quantlab
+- quantized
+- 4-bit-floor
+- $codec_id
+---
+
+# QuantLab Model Card — `$artifact_id`
+
+- **Source Model**: `$model_id` (`$model_fingerprint`)
+- **Codec / Variant**: `$codec_id` / `$variant_id`
+- **Artifact Size**: `$artifact_gib GiB` (`$artifact_bytes` bytes)
+- **Precision Floor**: `>= $min_bpw-bit` (hard 4-bit production floor enforced; 2-bit/3-bit banned)
+- **Quality Gate Status**: `$gate_status` (`LB(R)=$lb_avg` vs `T=$threshold_avg`, `alpha=$alpha_used`)
+- **Evaluation Mode**: `$eval_mode`
+- **Attestation Scope**: `$attestation_scope`
+- **Report SHA-256**: `$report_sha256`
+
+## Statistical Quality Gate Results
+
+$task_table
+
+## License & Attribution
+
+$license_notice
+
+## Offline Certificate Verification & Reproduction
+
+Verify the cryptographic certificate (for `server_attested` artifacts):
+
+```bash
+quantlab verify-cert report.json --verify-files
+```
+
+Reproduce exact `hf-ref-v2` evaluation:
+
+```bash
+$reproduce_cmd
+```
