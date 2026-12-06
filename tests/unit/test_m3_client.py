@@ -278,8 +278,39 @@ def test_key_client_and_updater_anti_downgrade(tmp_path: Path) -> None:
 
 
 def test_mainwindow_full_flows_and_ui_stall_under_100ms(
-    qapp: QApplication, tmp_path: Path
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import quantlab_client.services.worker_launcher as wl_mod
+    from quantlab_client.services.host_probe import HostProbeReport
+    from quantlab_core.ir.topology import HardwareProfile
+
+    mock_hw = HardwareProfile(
+        gpu_name="Mock RTX 4080",
+        gpu_uuid="GPU-MOCK-0000",
+        compute_capability=(8, 9),
+        vram_total_bytes=16 * 1024**3,
+        vram_free_bytes=15 * 1024**3,
+        ram_total_bytes=32 * 1024**3,
+        ram_available_bytes=24 * 1024**3,
+        shm_bytes=12 * 1024**3,
+        scratch_free_bytes=100 * 1024**3,
+        export_free_bytes=100 * 1024**3,
+        logical_cores=8,
+        is_wsl2=False,
+        driver_version="570.00",
+        numerics_key="mock:sm_89",
+    )
+    mock_probe = HostProbeReport(
+        hardware=mock_hw,
+        wsl_vm_working_set_bytes=0,
+        recommended_wsl_memory_bytes=24 * 1024**3,
+        effective_host_ram_bytes=24 * 1024**3,
+        memory_hygiene_warning=None,
+        storage_supported=True,
+        storage_warning=None,
+    )
+    monkeypatch.setattr(wl_mod, "probe_host_hardware", lambda **_kw: mock_probe)
+
     model_dir = tmp_path / "model"
     export_dir = tmp_path / "export"
     _write_fake_model_dir(model_dir)

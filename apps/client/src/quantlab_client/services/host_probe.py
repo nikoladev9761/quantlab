@@ -122,23 +122,26 @@ def probe_host_hardware(
     try:
         import pynvml  # type: ignore[import-not-found]
 
-        pynvml.nvmlInit()
         try:
-            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-            raw_name = pynvml.nvmlDeviceGetName(handle)
-            gpu_name = raw_name.decode("utf-8") if isinstance(raw_name, bytes) else str(raw_name)
-            raw_uuid = pynvml.nvmlDeviceGetUUID(handle)
-            gpu_uuid = raw_uuid.decode("utf-8") if isinstance(raw_uuid, bytes) else str(raw_uuid)
-            raw_drv = pynvml.nvmlSystemGetDriverVersion()
-            driver_ver = raw_drv.decode("utf-8") if isinstance(raw_drv, bytes) else str(raw_drv)
-            mem_info = pynvml.nvmlDeviceGetMemoryInfo(handle)
-            vram_total = int(mem_info.total)
-            vram_free = int(mem_info.free)
-            major, minor = pynvml.nvmlDeviceGetCudaComputeCapability(handle)
-            cc = (int(major), int(minor))
-        finally:
-            pynvml.nvmlShutdown()
-    except (ImportError, OSError, RuntimeError, AttributeError):
+            pynvml.nvmlInit()
+            try:
+                handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+                raw_name = pynvml.nvmlDeviceGetName(handle)
+                gpu_name = raw_name.decode("utf-8") if isinstance(raw_name, bytes) else str(raw_name)
+                raw_uuid = pynvml.nvmlDeviceGetUUID(handle)
+                gpu_uuid = raw_uuid.decode("utf-8") if isinstance(raw_uuid, bytes) else str(raw_uuid)
+                raw_drv = pynvml.nvmlSystemGetDriverVersion()
+                driver_ver = raw_drv.decode("utf-8") if isinstance(raw_drv, bytes) else str(raw_drv)
+                mem_info = pynvml.nvmlDeviceGetMemoryInfo(handle)
+                vram_total = int(mem_info.total)
+                vram_free = int(mem_info.free)
+                major, minor = pynvml.nvmlDeviceGetCudaComputeCapability(handle)
+                cc = (int(major), int(minor))
+            finally:
+                pynvml.nvmlShutdown()
+        except (pynvml.NVMLError, OSError, RuntimeError, AttributeError):
+            gpu_name = "cpu"
+    except ImportError:
         gpu_name = "cpu"
 
     hw = HardwareProfile(
