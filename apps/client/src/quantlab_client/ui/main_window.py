@@ -1,4 +1,4 @@
-"""QuantLab MainWindow integrating pre/post Topic Exams, Option A, Docker worker & Comparison View."""
+"""QuantLab v2.5 MainWindow implementing the complete mockup shell, navigation & workflows."""
 
 from __future__ import annotations
 
@@ -8,18 +8,24 @@ import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import (
     QApplication,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 from quantlab_core.ir.exam import (
+    TOPIC_LABELS,
     ExamReportCard,
     ExamSpec,
     SourceExamTarget,
@@ -35,11 +41,29 @@ from quantlab_core.protocol import (
 from quantlab_client.services.docker_env import build_docker_serve_cmd
 from quantlab_client.services.job_store import JobStore, StoredJobRecord
 from quantlab_client.services.worker_launcher import ModelInspectionOutcome, WorkerLauncher
+from quantlab_client.ui.api_key_section import ApiKeyPanel
+from quantlab_client.ui.components import (
+    NavStepItem,
+    make_badge_button,
+    set_badge,
+)
+from quantlab_client.ui.environment_section import EnvironmentPanel
 from quantlab_client.ui.exam_comparison_view import ExamComparisonViewWidget
 from quantlab_client.ui.exam_widgets import ExamScoreCardWidget, TopicSelectionWidget
+from quantlab_client.ui.modals import (
+    AutoUpdaterDialog,
+    CancelConfirmDialog,
+    PostExamOfferDialog,
+    PreExamOfferDialog,
+    RamPressureDialog,
+)
 from quantlab_client.ui.model_page import ModelPage
 from quantlab_client.ui.report_view import ReportViewWidget
 from quantlab_client.ui.run_page import RunPage
+from quantlab_client.ui.settings_page import APP_VERSION, SettingsPage
+from quantlab_client.ui.statistics_page import StatisticsPage
+from quantlab_client.ui.theme import ThemeMode, get_theme_qss, set_active_theme_mode
+from quantlab_client.ui.verdict_panel import VerdictPanel
 from quantlab_client.ui.wizard_dialog import SetupWizardDialog
 
 _ES_CONTINUOUS = 0x80000000
@@ -58,8 +82,20 @@ def set_windows_sleep_inhibited(active: bool) -> bool:
     return True
 
 
+class _AutoSizeStackedWidget(QStackedWidget):
+    """QStackedWidget sizing itself to the active page so QScrollArea never adds phantom blank space."""
+
+    def sizeHint(self) -> QSize:
+        cur = self.currentWidget()
+        return cur.sizeHint() if cur is not None else super().sizeHint()
+
+    def minimumSizeHint(self) -> QSize:
+        cur = self.currentWidget()
+        return cur.minimumSizeHint() if cur is not None else super().minimumSizeHint()
+
+
 class MainWindow(QMainWindow):
-    """Top-level QuantLab Desktop window orchestrating the full §5.1 DRY exam & optimization flow."""
+    """Top-level QuantLab v2.5 Desktop window matching quantlab_ui_mockup.html."""
 
     def __init__(
         self,
@@ -74,8 +110,9 @@ class MainWindow(QMainWindow):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("QuantLab v2.5 — LLM Optimization & Statistical Quality Gate")
-        self.resize(1040, 760)
+        self.setWindowTitle("QuantLab Desktop - LLM Optimization Tool")
+        self.resize(1180, 790)
+        self.setMinimumSize(960, 660)
 
         self.job_store = job_store or JobStore()
         self.launcher = worker_launcher or WorkerLauncher(self)
@@ -85,6 +122,10 @@ class MainWindow(QMainWindow):
         self._host_status_interval_s = host_status_interval_s
         self._dev_exam_limit = dev_exam_limit
 
+        self._theme_mode: ThemeMode = "dark"
+        self._onboarding_mode = not self.job_store.is_setup_completed()
+        self._api_key_state = "offline"
+
         self._active_outcome: ModelInspectionOutcome | None = None
         self._pre_exam: ExamReportCard | None = None
         self._current_job: StoredJobRecord | None = None
@@ -92,64 +133,313 @@ class MainWindow(QMainWindow):
         self._pending_post_artifact: dict | None = None
         self._pending_exam_req_id: str | None = None
         self._active_user_topics: tuple[str, ...] = ()
+        self._wizard_env_probed = False
 
+        # Root layout: Top Titlebar | (Left Nav + Scrollable Content Stack) | Bottom Statusbar
         central = QWidget()
+        central.setObjectName("centralRoot")
         self.setCentralWidget(central)
         outer = QVBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        # Top navigation / status bar
-        nav = QHBoxLayout()
-        self.title_lbl = QLabel("QuantLab v2.5")
-        self.title_lbl.setStyleSheet("font-size: 16px; font-weight: 700; color: #38bdf8;")
-        self.wizard_btn = QPushButton("Environment Setup Wizard")
-        self.wizard_btn.clicked.connect(self._open_wizard)
-        nav.addWidget(self.title_lbl)
-        nav.addStretch()
-        nav.addWidget(self.wizard_btn)
-        outer.addLayout(nav)
+        # 1. Top Header Bar (.qt-titlebar)
+        outer.addWidget(self._build_titlebar())
 
-        self.stack = QStackedWidget()
-        outer.addWidget(self.stack)
+        # 2. Body (.qt-body: Left Sidebar + Right Content Area)
+        body = QWidget()
+        body_row = QHBoxLayout(body)
+        body_row.setContentsMargins(0, 0, 0, 0)
+        body_row.setSpacing(0)
 
-        # Pages
+        self._nav_frame = QFrame()
+        self._nav_frame.setObjectName("qtNav")
+        self._nav_frame.setFixedWidth(212)
+        self._nav_layout = QVBoxLayout(self._nav_frame)
+        self._nav_layout.setContentsMargins(10, 14, 10, 12)
+        self._nav_layout.setSpacing(4)
+
+        self._nav_steps_host = QVBoxLayout()
+        self._nav_steps_host.setContentsMargins(0, 0, 0, 0)
+        self._nav_steps_host.setSpacing(4)
+        self._nav_layout.addLayout(self._nav_steps_host)
+        self._nav_layout.addStretch()
+        body_row.addWidget(self._nav_frame)
+
+        # Right scrollable content host
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        content_wrap = QWidget()
+        content_wrap.setObjectName("contentHost")
+        content_layout = QVBoxLayout(content_wrap)
+        content_layout.setContentsMargins(22, 16, 22, 18)
+        content_layout.setSpacing(0)
+
+        self.stack = _AutoSizeStackedWidget()
+        content_layout.addWidget(self.stack)
+        self._scroll.setWidget(content_wrap)
+        body_row.addWidget(self._scroll, 1)
+
+        outer.addWidget(body, 1)
+
+        # 3. Bottom Statusbar (.qt-statusbar)
+        outer.addWidget(self._build_statusbar())
+
+        # Instantiate all screens matching quantlab_ui_mockup.html
+        self.wizard_key_page = ApiKeyPanel(is_settings=False)
+        self.wizard_env_page = EnvironmentPanel(is_settings=False)
         self.model_page = ModelPage()
+        self.preflight_page = VerdictPanel(standalone_page=True)
         self.topic_widget = TopicSelectionWidget(show_no_baseline_warning=False)
         self.pre_scorecard = ExamScoreCardWidget()
         self.run_page = RunPage()
-        self.comparison_view = ExamComparisonViewWidget()
         self.report_view = ReportViewWidget()
+        self.comparison_view = ExamComparisonViewWidget()
+        self.statistics_page = StatisticsPage(self.job_store)
+        self.settings_page = SettingsPage()
 
-        for p in (
-            self.model_page,
-            self.topic_widget,
-            self.pre_scorecard,
-            self.run_page,
-            self.comparison_view,
-            self.report_view,
-        ):
-            self.stack.addWidget(p)
+        self._pages_by_id: dict[str, QWidget] = {
+            "wizard_key": self.wizard_key_page,
+            "wizard_host": self.wizard_env_page,
+            "model_select": self.model_page,
+            "preflight": self.preflight_page,
+            "topic_picker": self.topic_widget,
+            "pre_exam_card": self.pre_scorecard,
+            "live_run": self.run_page,
+            "report_view": self.report_view,
+            "exam_comparison": self.comparison_view,
+            "statistics": self.statistics_page,
+            "settings": self.settings_page,
+        }
+        for page in self._pages_by_id.values():
+            page.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+            self.stack.addWidget(page)
 
-        # Wire page signals
+        self._nav_items: list[NavStepItem] = []
+        self._rebuild_sidebar()
+        self.stack.currentChanged.connect(self._on_stack_changed)
+
+        # Wire all screen signals
+        self._wire_signals()
+
+        # First-install launch starts at Setup Wizard; subsequent launches start at Select Model
+        self._navigate("wizard_key" if self._onboarding_mode else "model_select")
+        self._on_stack_changed(self.stack.currentIndex())
+        self._sync_key_badges(self.settings_page.api_key_panel.current_state)
+
+    def _build_titlebar(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("qtTitlebar")
+        bar.setFixedHeight(44)
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(14, 0, 14, 0)
+        row.setSpacing(10)
+
+        logo = QLabel("Q")
+        logo.setObjectName("qtLogo")
+        logo.setFixedSize(24, 24)
+        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        title = QLabel("QuantLab Desktop")
+        title.setObjectName("qtTitleText")
+
+        ver = QLabel(f"v{APP_VERSION}")
+        ver.setObjectName("qtTitleVer")
+
+        row.addWidget(logo)
+        row.addWidget(title)
+        row.addWidget(ver)
+        row.addStretch()
+
+        self.api_key_pill = make_badge_button("Local-Only (No Key)", "muted")
+        self.api_key_pill.clicked.connect(self._on_key_pill_clicked)
+        row.addWidget(self.api_key_pill)
+
+        self.update_pill = make_badge_button("Check Updates", "blue")
+        self.update_pill.clicked.connect(self._on_open_updater)
+        row.addWidget(self.update_pill)
+
+        self.theme_toggle_btn = QPushButton("☀ White Mode")
+        self.theme_toggle_btn.setObjectName("themeToggleBtn")
+        self.theme_toggle_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.theme_toggle_btn.clicked.connect(self.toggle_theme)
+        row.addWidget(self.theme_toggle_btn)
+
+        return bar
+
+    def _build_statusbar(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("qtStatusbar")
+        bar.setFixedHeight(28)
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(14, 0, 14, 0)
+
+        self.status_left = QLabel(f"QuantLab v{APP_VERSION}")
+        self.status_left.setObjectName("qtStatusText")
+        self.status_right = QLabel("Theme: Dark Gray")
+        self.status_right.setObjectName("qtStatusText")
+
+        row.addWidget(self.status_left)
+        row.addStretch()
+        row.addWidget(self.status_right)
+        return bar
+
+    def _rebuild_sidebar(self) -> None:
+        self._nav_items.clear()
+        while self._nav_steps_host.count():
+            item = self._nav_steps_host.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+        if self._onboarding_mode:
+            steps = [
+                ("wizard_key", "Setup Wizard"),
+                ("wizard_host", "Environment"),
+                ("model_select", "Select Model"),
+                ("preflight", "Pre-Run Simulation"),
+                ("topic_picker", "Model Exam"),
+                ("live_run", "Running Job"),
+                ("report_view", "Report & Export"),
+                ("exam_comparison", "Comparison"),
+                ("statistics", "Statistics"),
+            ]
+        else:
+            steps = [
+                ("model_select", "Select Model"),
+                ("preflight", "Pre-Run Simulation"),
+                ("topic_picker", "Model Exam"),
+                ("live_run", "Running Job"),
+                ("report_view", "Report & Export"),
+                ("exam_comparison", "Comparison"),
+                ("statistics", "Statistics"),
+                ("settings", "Settings"),
+            ]
+
+        for idx, (target_id, label) in enumerate(steps, start=1):
+            nav_item = NavStepItem(target_id, idx, label)
+            nav_item.clicked.connect(self._navigate)
+            self._nav_items.append(nav_item)
+            self._nav_steps_host.addWidget(nav_item)
+
+        self._sync_sidebar_highlight()
+
+    def _sync_sidebar_highlight(self) -> None:
+        cur = self.stack.currentWidget()
+        cur_id = "model_select"
+        for pid, widget in self._pages_by_id.items():
+            if widget is cur:
+                cur_id = pid
+                break
+        # Pre-exam scorecard highlights "Model Exam" step
+        if cur_id == "pre_exam_card":
+            cur_id = "topic_picker"
+
+        active_idx = next((i for i, it in enumerate(self._nav_items) if it.target_id == cur_id), -1)
+        for i, item in enumerate(self._nav_items):
+            is_onboarding_step = self._onboarding_mode and item.target_id in ("wizard_key", "wizard_host")
+            is_done = is_onboarding_step and active_idx > -1 and i < active_idx
+            item.set_state(active=(i == active_idx), done=is_done)
+
+    def _on_stack_changed(self, _index: int) -> None:
+        cur = self.stack.currentWidget()
+        for i in range(self.stack.count()):
+            w = self.stack.widget(i)
+            if w is cur:
+                w.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            else:
+                w.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.stack.adjustSize()
+        self.stack.updateGeometry()
+        self._scroll.verticalScrollBar().setValue(0)
+        self._sync_sidebar_highlight()
+
+    def _navigate(self, target_id: str) -> None:
+        widget = self._pages_by_id.get(target_id)
+        if widget is None:
+            return
+        # Match mockup sidebar transition: once user gets past 'Select Model', switch to Regular Launch sidebar (with Settings)
+        if self._onboarding_mode and target_id not in ("wizard_key", "wizard_host", "model_select"):
+            self.job_store.mark_setup_completed()
+            self.settings_page.api_key_panel.refresh_from_keyring()
+            self._onboarding_mode = False
+            self._rebuild_sidebar()
+        if target_id == "wizard_host" and not self._wizard_env_probed:
+            self._wizard_env_probed = True
+            self.wizard_env_page.run_probe_async()
+        elif target_id == "statistics":
+            self.statistics_page.refresh_history()
+        self.stack.setCurrentWidget(widget)
+
+    def toggle_theme(self) -> None:
+        self._theme_mode = "light" if self._theme_mode == "dark" else "dark"
+        set_active_theme_mode(self._theme_mode)
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(get_theme_qss(self._theme_mode))
+        if self._theme_mode == "light":
+            self.theme_toggle_btn.setText("☾ Dark Mode")
+            self.status_right.setText("Theme: White")
+        else:
+            self.theme_toggle_btn.setText("☀ White Mode")
+            self.status_right.setText("Theme: Dark Gray")
+
+    def _wire_signals(self) -> None:
+        # Onboarding pages
+        self.wizard_key_page.key_state_changed.connect(self._on_key_state_changed)
+        self.wizard_key_page.primary_action_clicked.connect(lambda: self._navigate("wizard_host"))
+        self.wizard_env_page.back_clicked.connect(lambda: self._navigate("wizard_key"))
+        self.wizard_env_page.next_clicked.connect(self._finish_onboarding)
+        self.wizard_env_page.export_dir_changed.connect(self._sync_export_dir)
+
+        # Select Model page
         self.model_page.inspection_ready.connect(self._on_inspection_ready)
         self.model_page.test_model_first_clicked.connect(self._on_test_model_first)
         self.model_page.skip_to_optimize_clicked.connect(self._on_skip_to_optimize)
+        self.model_page.preflight_requested.connect(lambda: self._navigate("preflight"))
+        self.model_page.environment_requested.connect(self._open_environment_view)
 
+        # Pre-Run Simulation page
+        self.preflight_page.back_to_model_clicked.connect(lambda: self._navigate("model_select"))
+        self.preflight_page.continue_clicked.connect(self._on_preflight_continue)
+        self.preflight_page.switch_to_cloud_clicked.connect(self._on_switch_to_cloud)
+
+        # Model Exam & Scorecard
         self.topic_widget.cancel_requested.connect(self._on_topic_cancel)
         self.topic_widget.run_exam_requested.connect(self._on_run_exam_requested)
-
-        self.pre_scorecard.cancel_clicked.connect(lambda: self.stack.setCurrentWidget(self.model_page))
+        self.pre_scorecard.cancel_clicked.connect(lambda: self._navigate("model_select"))
         self.pre_scorecard.optimize_clicked.connect(self._on_optimize_after_pre_exam)
 
+        # Live Run page
         self.run_page.cancel_requested.connect(self._on_cancel_active_job)
         self.run_page.take_exam_again_clicked.connect(self._on_take_exam_again)
         self.run_page.take_topic_exam_clicked.connect(self._on_take_topic_exam_no_baseline)
-        self.run_page.skip_exam_clicked.connect(lambda: self.stack.setCurrentWidget(self.model_page))
+        self.run_page.skip_exam_clicked.connect(lambda: self._navigate("model_select"))
         self.run_page.view_report_clicked.connect(self._on_view_report)
 
-        self.comparison_view.back_requested.connect(lambda: self.stack.setCurrentWidget(self.run_page))
-        self.report_view.back_requested.connect(lambda: self.stack.setCurrentWidget(self.run_page))
+        # Report & Comparison pages
+        self.report_view.back_requested.connect(lambda: self._navigate("live_run"))
+        self.report_view.new_job_requested.connect(lambda: self._navigate("model_select"))
+        self.report_view.post_exam_requested.connect(self._open_post_exam_modal)
+        self.comparison_view.back_requested.connect(lambda: self._navigate("report_view"))
+        self.comparison_view.optimize_another_requested.connect(lambda: self._navigate("model_select"))
+        self.comparison_view.test_another_format_requested.connect(self._open_post_exam_modal)
 
-        # Wire WorkerLauncher signals
+        # Statistics & Settings
+        self.statistics_page.manage_key_clicked.connect(self._open_settings_key)
+        self.statistics_page.select_model_clicked.connect(lambda: self._navigate("model_select"))
+        self.settings_page.key_state_changed.connect(self._on_key_state_changed)
+        self.settings_page.view_statistics_requested.connect(lambda: self._navigate("statistics"))
+        self.settings_page.back_to_model_requested.connect(lambda: self._navigate("model_select"))
+        self.settings_page.check_updates_requested.connect(self._on_open_updater)
+        self.settings_page.export_dir_changed.connect(self._sync_export_dir)
+
+        # WorkerLauncher signals
         self.launcher.stage_started.connect(self.run_page.on_stage_started)
         self.launcher.stage_progress.connect(self.run_page.on_stage_progress)
         self.launcher.stage_finished.connect(self.run_page.on_stage_finished)
@@ -160,6 +450,69 @@ class MainWindow(QMainWindow):
         self.launcher.job_finished.connect(self._on_job_finished)
         self.launcher.error_received.connect(self._on_worker_error)
 
+    def _sync_export_dir(self, path_str: str) -> None:
+        if path_str:
+            self.model_page.export_path_edit.setText(path_str)
+            self.wizard_env_page.set_export_dir(path_str)
+            self.settings_page.env_panel.set_export_dir(path_str)
+
+    def _finish_onboarding(self) -> None:
+        self.job_store.mark_setup_completed()
+        self.settings_page.api_key_panel.refresh_from_keyring()
+        # Keep First-Install sidebar with checkmarks while on Select Model (matches mockup);
+        # moving past Select Model transitions immediately to Regular Launch sidebar (1..8 Settings).
+        self._navigate("model_select")
+
+    def _open_environment_view(self) -> None:
+        if self._onboarding_mode:
+            self._navigate("wizard_host")
+        else:
+            self.settings_page.select_tab("environment")
+            self._navigate("settings")
+
+    def _open_settings_key(self) -> None:
+        self._onboarding_mode = False
+        self._rebuild_sidebar()
+        self.settings_page.select_tab("api_key")
+        self._navigate("settings")
+
+    def _on_key_pill_clicked(self) -> None:
+        if self._onboarding_mode:
+            self._navigate("wizard_key")
+        else:
+            self._open_settings_key()
+
+    def _on_key_state_changed(self, state: str, _detail: str) -> None:
+        self._sync_key_badges(state)
+
+    def _sync_key_badges(self, state: str) -> None:
+        self._api_key_state = state
+        cloud_allowed = state == "active"
+        self.model_page.set_cloud_enabled(cloud_allowed)
+        self.preflight_page.set_cloud_enabled(cloud_allowed)
+        self.statistics_page.set_key_state(state)
+        if state == "active":
+            set_badge(self.api_key_pill, "API Key: Active", "green")
+            set_badge(self.update_pill, "Check Updates", "blue")
+        elif state == "revoked":
+            set_badge(self.api_key_pill, "API Key: Revoked", "red")
+            set_badge(self.update_pill, "Updates blocked", "red")
+        else:
+            set_badge(self.api_key_pill, "Local-Only (No Key)", "muted")
+            set_badge(self.update_pill, "Updates Locked", "muted")
+
+    def _on_open_updater(self) -> None:
+        if self._api_key_state == "revoked":
+            status = "auth_error"
+        elif self._api_key_state == "offline":
+            status = "no_key"
+        else:
+            status = "up_to_date"
+        dlg = AutoUpdaterDialog(current_version=APP_VERSION, status=status, parent=self)
+        dlg.exec()
+        if dlg.manage_key_requested:
+            self._open_settings_key()
+
     def _open_wizard(self) -> None:
         dlg = SetupWizardDialog(self)
         dlg.exec()
@@ -169,6 +522,68 @@ class MainWindow(QMainWindow):
             self._active_outcome = outcome
             self._pre_exam = None
             self._active_user_topics = ()
+            self.topic_widget.set_model_ready(True)
+            self.preflight_page.set_verdict(outcome.verdict, outcome=outcome)
+            hw = outcome.host_report.hardware
+            vram_gb = hw.vram_total_bytes / (1024**3)
+            self.run_page.kpi_vram[1].setText(f"{vram_gb:.1f} GB" if vram_gb > 0 else "CPU")
+
+    def _on_preflight_continue(self) -> None:
+        if self._active_outcome is None:
+            return
+        # Check host RAM pressure warning (§6.3) if present on Windows
+        hr = self._active_outcome.host_report
+        if hr.memory_hygiene_warning and self.model_page.execution_mode == "local":
+            avail_gb = hr.effective_host_ram_bytes / (1024**3)
+            req_gb = hr.recommended_wsl_memory_bytes / (1024**3)
+            ram_dlg = RamPressureDialog(available_gb=avail_gb, required_gb=req_gb, parent=self)
+            if ram_dlg.exec() != RamPressureDialog.DialogCode.Accepted:
+                return
+
+        model_name = self._active_outcome.topology.model_id
+        dlg = PreExamOfferDialog(model_name=model_name, parent=self)
+        res = dlg.exec()
+        if res == PreExamOfferDialog.RESULT_TEST_FIRST:
+            self._on_test_model_first()
+        elif res == PreExamOfferDialog.RESULT_SKIP_TO_OPT:
+            self._on_skip_to_optimize()
+
+    def _on_switch_to_cloud(self) -> None:
+        if self._api_key_state != "active":
+            self._open_settings_key()
+            return
+        self.model_page.set_execution_mode("cloud")
+        self._navigate("model_select")
+
+    def _open_post_exam_modal(self) -> None:
+        arts = list(self.run_page._sealed_artifacts)
+        if not arts and self._current_job is not None:
+            arts = list(self._current_job.sealed_artifacts)
+        if not arts:
+            self._navigate("topic_picker")
+            return
+        has_pre = self._pre_exam is not None
+        pre_topics = [
+            TOPIC_LABELS.get(tid, str(tid))
+            for tid in (self._pre_exam.spec.selected_topics if self._pre_exam is not None else ())
+        ]
+        src_bytes = (
+            self._current_job.source_bytes
+            if self._current_job is not None
+            else (self._active_outcome.topology.checkpoint_bytes if self._active_outcome else 0)
+        )
+        dlg = PostExamOfferDialog(
+            artifacts=arts,
+            has_pre_exam=has_pre,
+            pre_exam_topics=pre_topics,
+            source_bytes=src_bytes,
+            parent=self,
+        )
+        if dlg.exec() == PostExamOfferDialog.DialogCode.Accepted and dlg.selected_artifact:
+            if has_pre:
+                self._on_take_exam_again(dlg.selected_artifact)
+            else:
+                self._on_take_topic_exam_no_baseline(dlg.selected_artifact)
 
     def _ensure_worker_running(self, source_dir: Path, export_dir: Path) -> None:
         if self.launcher.is_running:
@@ -237,7 +652,6 @@ class MainWindow(QMainWindow):
         else:
             art = self._pending_post_artifact or {}
             art_dir = str(art.get("artifact_dir", ""))
-            # Translate Windows host export path to container /export path if needed
             if art_dir and not art_dir.startswith("/export"):
                 try:
                     rel = Path(art_dir).resolve().relative_to(export_dir.resolve()).as_posix()
@@ -308,7 +722,17 @@ class MainWindow(QMainWindow):
         self._current_job = rec
         self.job_store.save_job(rec)
 
-        self.run_page.reset_for_job(job_id, has_pre_exam=(self._pre_exam is not None))
+        exec_lbl = (
+            "Cloud Server"
+            if (self.model_page.execution_mode == "cloud" and self._api_key_state == "active")
+            else "Local"
+        )
+        self.run_page.reset_for_job(
+            job_id,
+            has_pre_exam=(self._pre_exam is not None),
+            codecs=codecs,
+            execution_mode=exec_lbl,
+        )
         self.stack.setCurrentWidget(self.run_page)
 
         set_windows_sleep_inhibited(True)
@@ -330,8 +754,13 @@ class MainWindow(QMainWindow):
         return rec
 
     def _on_cancel_active_job(self) -> None:
-        if self._current_job is not None:
-            self.launcher.send_cancel_job(self._current_job.job_id)
+        if self._current_job is None:
+            return
+        if self.isVisible():
+            dlg = CancelConfirmDialog(self)
+            if dlg.exec() != CancelConfirmDialog.DialogCode.Accepted:
+                return
+        self.launcher.send_cancel_job(self._current_job.job_id)
 
     def _on_job_finished(self, ev: object) -> None:
         if not isinstance(ev, JobFinishedEvent):
@@ -345,6 +774,7 @@ class MainWindow(QMainWindow):
             if self._pre_exam is None and pre_exam_id:
                 self._pre_exam = self.job_store.load_exam(pre_exam_id)
         self.run_page.on_job_finished(ev, has_pre_exam=(self._pre_exam is not None))
+        self.statistics_page.refresh_history()
 
     def _on_take_exam_again(self, art: dict) -> None:
         if self._pre_exam is None:
@@ -359,6 +789,7 @@ class MainWindow(QMainWindow):
         # Case B: reuse shared TopicSelectionWidget(show_no_baseline_warning=True)
         self._pending_exam_kind = "post"
         self._pending_post_artifact = art
+        self.topic_widget.set_model_ready(True)
         self.topic_widget.set_show_no_baseline_warning(True)
         self.stack.setCurrentWidget(self.topic_widget)
 
@@ -371,7 +802,8 @@ class MainWindow(QMainWindow):
 
         if isinstance(card.target, SourceExamTarget) or self._pending_exam_kind == "pre":
             self._pre_exam = card
-            self.pre_scorecard.set_report_card(card)
+            model_lbl = self._active_outcome.topology.model_id if self._active_outcome else ""
+            self.pre_scorecard.set_report_card(card, model_label=model_lbl)
             self.stack.setCurrentWidget(self.pre_scorecard)
             return
 

@@ -20,6 +20,7 @@ DEFAULT_WORKER_IMAGE = "quantlab-worker:dev"
 DEFAULT_DATA_VOLUME = "quantlab-data"
 STOP_TIMEOUT_SECONDS = 30
 _GIB = 1024**3
+_NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
 def default_worker_image() -> str:
@@ -56,6 +57,7 @@ def pull_worker_image(
             text=True,
             timeout=timeout_s,
             check=False,
+            creationflags=_NO_WINDOW_FLAGS,
         )
         out = (proc.stdout + "\n" + proc.stderr).strip()
         return proc.returncode == 0, out or target
@@ -156,6 +158,7 @@ def check_docker_available(timeout_s: float = 10.0) -> tuple[bool, str]:
             text=True,
             timeout=timeout_s,
             check=False,
+            creationflags=_NO_WINDOW_FLAGS,
         )
         if proc.returncode == 0:
             return True, proc.stdout.strip()
@@ -172,6 +175,7 @@ def check_image_present(image: str, timeout_s: float = 10.0) -> bool:
             text=True,
             timeout=timeout_s,
             check=False,
+            creationflags=_NO_WINDOW_FLAGS,
         )
         return proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
@@ -186,6 +190,7 @@ def run_gpucheck(image: str = DEFAULT_GPUCHECK_IMAGE, timeout_s: float = 45.0) -
             text=True,
             timeout=timeout_s,
             check=False,
+            creationflags=_NO_WINDOW_FLAGS,
         )
         out = (proc.stdout + "\n" + proc.stderr).strip()
         return proc.returncode == 0, out
@@ -214,6 +219,7 @@ def run_worker_doctor(image: str = DEFAULT_WORKER_IMAGE, timeout_s: float = 120.
             text=True,
             timeout=timeout_s,
             check=False,
+            creationflags=_NO_WINDOW_FLAGS,
         )
         out = (proc.stdout + "\n" + proc.stderr).strip()
         return proc.returncode == 0, out

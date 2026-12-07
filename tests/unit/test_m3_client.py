@@ -134,8 +134,14 @@ def test_shared_topic_widget_and_comparison_case_a_and_b(qapp: QApplication) -> 
     # Single shared TopicSelectionWidget toggles warning banner for Case B vs Pre-Exam
     w_pre = TopicSelectionWidget(show_no_baseline_warning=False)
     assert w_pre.no_baseline_warning_banner.isHidden() is True
+    assert w_pre.selected_topics() == ()
+    assert w_pre.run_exam_btn.isEnabled() is False
     w_pre.set_show_no_baseline_warning(True)
     assert w_pre.no_baseline_warning_banner.isHidden() is False
+    w_pre.topic_checkboxes["math_logic"].setChecked(True)
+    assert w_pre.run_exam_btn.isEnabled() is False  # Still disabled until model is ready
+    w_pre.set_model_ready(True)
+    assert w_pre.run_exam_btn.isEnabled() is True
     spec = w_pre.selected_spec()
     assert "math_logic" in spec.selected_topics
 
@@ -409,6 +415,7 @@ for line in sys.stdin:
         win.model_page.test_first_btn.click()
         assert win.stack.currentWidget() is win.topic_widget
         assert win.topic_widget.no_baseline_warning_banner.isHidden() is True
+        win.topic_widget.topic_checkboxes["math_logic"].setChecked(True)
         win.topic_widget.run_exam_btn.click()
 
         _wait_until(lambda: win.stack.currentWidget() is win.pre_scorecard)

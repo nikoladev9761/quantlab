@@ -122,6 +122,32 @@ class JobStore:
         self.exams_dir = self.store_dir / "exams"
         self.jobs_dir = self.store_dir / "jobs"
         self.comparisons_dir = self.store_dir / "comparisons"
+        self.state_path = self.store_dir / "client_state.json"
+
+    def is_setup_completed(self) -> bool:
+        """Return True iff first-install onboarding has already been completed."""
+        if not self.state_path.is_file():
+            return False
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+            return bool(raw.get("setup_completed", False))
+        except (OSError, ValueError, TypeError):
+            return False
+
+    def mark_setup_completed(self) -> Path:
+        """Persist completion of first-install onboarding so subsequent launches use regular mode."""
+        existing: dict[str, Any] = {}
+        if self.state_path.is_file():
+            try:
+                raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    existing = raw
+            except (OSError, ValueError, TypeError):
+                existing = {}
+        existing["setup_completed"] = True
+        existing["setup_completed_at_s"] = time.time()
+        _atomic_write_json(self.state_path, existing)
+        return self.state_path
 
     def save_exam(self, card: ExamReportCard) -> Path:
         path = self.exams_dir / f"{card.exam_id}.json"

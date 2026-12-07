@@ -182,6 +182,7 @@ class WorkerLauncher(QObject):
                     text=True,
                     encoding="utf-8",
                     bufsize=1,
+                    creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0),
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 with self._write_lock:

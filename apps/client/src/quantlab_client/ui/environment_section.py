@@ -1,0 +1,374 @@
+"""Reusable Environment (Hardware, Storage & WSL) screen matching quantlab_ui_mockup.html."""
+
+from __future__ import annotations
+
+import platform
+import shutil
+import threading
+from pathlib import Path
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QFileDialog,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QVBoxLayout,
+    QWidget,
+)
+from quantlab_core.requirements import (
+    compute_recommended_wsl_memory_bytes,
+    compute_recommended_wsl_processors,
+)
+
+from quantlab_client.services.docker_env import (
+    DEFAULT_GPUCHECK_IMAGE,
+    WslConfigCheck,
+    apply_wslconfig,
+    check_docker_available,
+    check_image_present,
+    check_wslconfig,
+    default_worker_image,
+)
+from quantlab_client.services.host_probe import HostProbeReport, probe_host_hardware
+from quantlab_client.ui.components import (
+    Banner,
+    Card,
+    KVList,
+    PageHeader,
+    ScreenActions,
+    SettingTile,
+    make_badge,
+    make_button,
+    set_badge,
+)
+
+
+def _fmt_gib(n_bytes: int) -> str:
+    return f"{n_bytes / (1024**3):.1f} GB"
+
+
+class EnvironmentPanel(QWidget):
+    """Screen 2 (First Install) & Settings -> Environment sub-view."""
+
+    back_clicked = Signal()
+    next_clicked = Signal()
+    export_dir_changed = Signal(str)
+    cache_dir_changed = Signal(str)
+    probe_completed = Signal(object)  # HostProbeReport
+
+    _probe_ready = Signal(object, object, bool, str, bool)
+
+    def __init__(
+        self,
+        *,
+        is_settings: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("pageRoot")
+        self._is_settings = is_settings
+        self._cache_dir = Path.home() / "QuantLab" / "data"
+        self._export_dir = Path.home() / "quantlab_exports"
+        self._last_report: HostProbeReport | None = None
+        self._last_wsl: WslConfigCheck | None = None
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(12)
+
+        self.recheck_btn = make_button("Check Again", small=True)
+        self.recheck_btn.clicked.connect(self.run_probe_async)
+        self.header = PageHeader(
+            "Settings — Your Environment" if is_settings else "Your Environment",
+            "Verifies your hardware to make sure minimum requirements are met.",
+            right_widget=self.recheck_btn,
+        )
+        root.addWidget(self.header)
+
+        self.banner = Banner(
+            "Checking Hardware, Storage & Container Runtime…",
+            "Running non-blocking host hardware and WSL memory probes.",
+            tone="blue",
+            badge_text="PROBING",
+        )
+        root.addWidget(self.banner)
+
+        # 2-column grid: GPU & Container Runtime | Storage and RAM
+        cards_row = QHBoxLayout()
+        cards_row.setSpacing(14)
+
+        self.gpu_badge = make_badge("CHECKING", "muted")
+        self.gpu_card = Card("GPU & Container Runtime", right_widget=self.gpu_badge)
+        self.gpu_kv = KVList(
+            [
+                ("GPU Device", "Detecting…"),
+                ("Docker Runtime", "Checking…"),
+                ("Worker Image", default_worker_image()),
+            ],
+            key_width=130,
+        )
+        self.gpu_card.body_layout.addWidget(self.gpu_kv)
+        cards_row.addWidget(self.gpu_card, 1)
+
+        self.storage_badge = make_badge("NVMe SSD", "green")
+        self.storage_card = Card("Storage and RAM", right_widget=self.storage_badge)
+
+        cache_row_w = QWidget()
+        cache_col = QVBoxLayout(cache_row_w)
+        cache_col.setContentsMargins(0, 0, 0, 0)
+        cache_col.setSpacing(5)
+        self.cache_lbl = QLabel(str(self._cache_dir))
+        self.cache_lbl.setObjectName("kvVal")
+        self.cache_lbl.setWordWrap(True)
+        self.browse_cache_btn = make_button("Browse…", small=True)
+        self.browse_cache_btn.clicked.connect(self._browse_cache)
+        cache_col.addWidget(self.cache_lbl)
+        cache_col.addWidget(self.browse_cache_btn, 0, Qt.AlignmentFlag.AlignLeft)
+
+        export_row_w = QWidget()
+        export_col = QVBoxLayout(export_row_w)
+        export_col.setContentsMargins(0, 0, 0, 0)
+        export_col.setSpacing(5)
+        self.export_lbl = QLabel(str(self._export_dir))
+        self.export_lbl.setObjectName("kvVal")
+        self.export_lbl.setWordWrap(True)
+        self.browse_export_btn = make_button("Browse…", small=True)
+        self.browse_export_btn.clicked.connect(self._browse_export)
+        export_col.addWidget(self.export_lbl)
+        export_col.addWidget(self.browse_export_btn, 0, Qt.AlignmentFlag.AlignLeft)
+
+        self.storage_kv = KVList(
+            [
+                ("Cache & Temp Data", cache_row_w),
+                ("Export to:", export_row_w),
+                ("Currently available RAM", "Measuring…"),
+            ],
+            key_width=130,
+        )
+        self.storage_card.body_layout.addWidget(self.storage_kv)
+        cards_row.addWidget(self.storage_card, 1)
+        root.addLayout(cards_row)
+
+        # WSL Configuration Card (Clean 3x2 human-readable SettingTile grid)
+        self.wsl_right_host = QWidget()
+        wsl_right_row = QHBoxLayout(self.wsl_right_host)
+        wsl_right_row.setContentsMargins(0, 0, 0, 0)
+        wsl_right_row.setSpacing(6)
+        self.wsl_status_badge = make_badge("Applied", "green")
+        self.apply_wsl_btn = make_button("Apply Optimal WSL Config", variant="primary", small=True)
+        self.apply_wsl_btn.clicked.connect(self._on_apply_wsl)
+        self.apply_wsl_btn.setVisible(False)
+        wsl_right_row.addWidget(self.wsl_status_badge)
+        wsl_right_row.addWidget(self.apply_wsl_btn)
+
+        self.wsl_card = Card("WSL Configuration", right_widget=self.wsl_right_host)
+        wsl_grid = QGridLayout()
+        wsl_grid.setContentsMargins(0, 0, 0, 0)
+        wsl_grid.setSpacing(8)
+
+        self.tile_mem = SettingTile("Memory Limit", "—")
+        self.tile_cpu = SettingTile("CPU Threads", "—")
+        self.tile_swap = SettingTile("Swap Space", "4 GB")
+        self.tile_reclaim = SettingTile("Memory Reclaim", "Gradual (automatic)")
+        self.tile_vhd = SettingTile("Virtual Disk", "Sparse VHD enabled")
+        self.tile_swappiness = SettingTile("Swappiness", "Low (1) — avoids disk paging")
+
+        tiles = [
+            self.tile_mem,
+            self.tile_cpu,
+            self.tile_swap,
+            self.tile_reclaim,
+            self.tile_vhd,
+            self.tile_swappiness,
+        ]
+        for idx, tile in enumerate(tiles):
+            wsl_grid.addWidget(tile, idx // 3, idx % 3)
+        self.wsl_card.body_layout.addLayout(wsl_grid)
+        root.addWidget(self.wsl_card)
+
+        root.addSpacing(4)
+
+        back_lbl = "← API Key Settings" if is_settings else "← Back to API Key"
+        next_lbl = "Back to Select Model →" if is_settings else "Finish Setup & Select Model →"
+        self.back_btn = make_button(back_lbl)
+        self.back_btn.clicked.connect(self.back_clicked.emit)
+        self.next_btn = make_button(next_lbl, variant="primary")
+        self.next_btn.clicked.connect(self.next_clicked.emit)
+        root.addWidget(ScreenActions(self.back_btn, [self.next_btn]))
+        root.addStretch()
+
+        self._probe_ready.connect(self._apply_probe_result)
+
+    def set_export_dir(self, path_str: str) -> None:
+        if path_str:
+            self._export_dir = Path(path_str)
+            self._update_path_labels()
+
+    def _update_path_labels(self) -> None:
+        try:
+            c_target = self._cache_dir if self._cache_dir.exists() else Path.home()
+            c_free = shutil.disk_usage(c_target).free / (1024**3)
+            self.cache_lbl.setText(f"{self._cache_dir} ({c_free:.0f} GB free)")
+        except OSError:
+            self.cache_lbl.setText(str(self._cache_dir))
+
+        try:
+            e_target = self._export_dir if self._export_dir.exists() else Path.home()
+            e_free = shutil.disk_usage(e_target).free / (1024**3)
+            self.export_lbl.setText(f"{self._export_dir} ({e_free:.0f} GB free)")
+        except OSError:
+            self.export_lbl.setText(str(self._export_dir))
+
+    def _browse_cache(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "Select Cache & Temp Data Folder")
+        if chosen:
+            self._cache_dir = Path(chosen)
+            self._update_path_labels()
+            self.cache_dir_changed.emit(chosen)
+
+    def _browse_export(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "Select Export Folder")
+        if chosen:
+            self._export_dir = Path(chosen)
+            self._update_path_labels()
+            self.export_dir_changed.emit(chosen)
+
+    def run_probe_async(self) -> None:
+        self.recheck_btn.setEnabled(False)
+        self.recheck_btn.setText("Checking…")
+        cache_p = self._cache_dir if self._cache_dir.exists() else None
+        export_p = self._export_dir if self._export_dir.exists() else None
+
+        def _bg() -> None:
+            rep = probe_host_hardware(scratch_path=cache_p, export_path=export_p)
+            hw = rep.hardware
+            wsl = check_wslconfig(hw.ram_total_bytes, hw.logical_cores)
+            ok_docker, docker_ver = check_docker_available(timeout_s=4.0)
+            has_gpucheck = check_image_present(DEFAULT_GPUCHECK_IMAGE, timeout_s=3.0) if ok_docker else False
+            self._probe_ready.emit(rep, wsl, ok_docker, docker_ver, has_gpucheck)
+
+        threading.Thread(target=_bg, daemon=True, name="ql-env-probe").start()
+
+    def _apply_probe_result(
+        self,
+        rep: object,
+        wsl: object,
+        ok_docker: bool,
+        docker_ver: str,
+        has_gpucheck: bool,
+    ) -> None:
+        self.recheck_btn.setEnabled(True)
+        self.recheck_btn.setText("Check Again")
+        if not isinstance(rep, HostProbeReport) or not isinstance(wsl, WslConfigCheck):
+            return
+        self._last_report = rep
+        self._last_wsl = wsl
+        hw = rep.hardware
+        self._update_path_labels()
+
+        has_cuda = hw.gpu_name.lower() != "cpu" and hw.vram_total_bytes > 0
+        rec_gb = max(4, round(compute_recommended_wsl_memory_bytes(hw.ram_total_bytes) / (1024**3)))
+        total_gb = round(hw.ram_total_bytes / (1024**3))
+        avail_gb = rep.effective_host_ram_bytes / (1024**3)
+        rec_procs = compute_recommended_wsl_processors(hw.logical_cores)
+
+        # GPU card
+        if has_cuda:
+            cc_str = f"sm_{hw.compute_capability[0]}{hw.compute_capability[1]}"
+            vram_gb = hw.vram_total_bytes / (1024**3)
+            self.gpu_kv.set_value("GPU Device", f"{hw.gpu_name} ({vram_gb:.1f} GB, {cc_str})", tone="green")
+            set_badge(self.gpu_badge, "PASS" if ok_docker else "GPU OK", "green" if ok_docker else "amber")
+            self.gpu_card.set_border_tone("")
+        else:
+            self.gpu_kv.set_value("GPU Device", f"No NVIDIA CUDA GPU detected ({platform.system()})", tone="red")
+            set_badge(self.gpu_badge, "FAILED", "red")
+            self.gpu_card.set_border_tone("red")
+
+        if ok_docker:
+            gc_txt = "gpucheck ready" if has_gpucheck else "daemon connected"
+            self.gpu_kv.set_value("Docker Runtime", f"Docker {docker_ver} ({gc_txt})", tone="green")
+        else:
+            self.gpu_kv.set_value("Docker Runtime", "Docker Desktop not running", tone="amber")
+
+        self.gpu_kv.set_value("Worker Image", default_worker_image())
+
+        # Storage & RAM
+        ram_ok = rep.memory_hygiene_warning is None
+        ram_str = f"{avail_gb:.1f} GB (WSL target: {rec_gb} GB on {total_gb} GB host)"
+        self.storage_kv.set_value("Currently available RAM", ram_str, tone="" if ram_ok else "amber")
+        if not rep.storage_supported:
+            set_badge(self.storage_badge, "NETWORK PATH", "red")
+        elif not ram_ok:
+            set_badge(self.storage_badge, "LOW RAM", "amber")
+        else:
+            set_badge(self.storage_badge, "NVMe / SSD", "green")
+
+        # WSL tiles
+        if wsl.compliant:
+            self.wsl_status_badge.setVisible(True)
+            set_badge(self.wsl_status_badge, "Applied", "green")
+            self.apply_wsl_btn.setVisible(False)
+            self.tile_mem.set_value(f"{rec_gb} GB")
+            self.tile_cpu.set_value(f"{rec_procs} of {hw.logical_cores} ({max(1, hw.logical_cores - rec_procs)} reserved)")
+            self.tile_swap.set_value("4 GB")
+            self.tile_reclaim.set_value("Gradual (automatic)")
+            self.tile_vhd.set_value("Sparse VHD enabled")
+            self.tile_swappiness.set_value("Low (1) — avoids disk paging")
+        else:
+            self.wsl_status_badge.setVisible(True)
+            set_badge(self.wsl_status_badge, "Needs Adjustments", "amber")
+            self.apply_wsl_btn.setVisible(True)
+            default_cap = max(4, total_gb // 2)
+            self.tile_mem.set_value(f"{default_cap} GB → {rec_gb} GB", tone="amber")
+            self.tile_cpu.set_value(f"Default → {rec_procs} of {hw.logical_cores}")
+            self.tile_swap.set_value("Default → 4 GB")
+            self.tile_reclaim.set_value("Off → Gradual", tone="amber")
+            self.tile_vhd.set_value("Standard → Sparse VHD")
+            self.tile_swappiness.set_value("60 → 1 (Low)")
+
+        # Top banner
+        if not has_cuda:
+            self.banner.set_banner(
+                "Local GPU Execution Unavailable (No NVIDIA CUDA GPU)",
+                "No compatible NVIDIA CUDA GPU was detected on this machine. Local optimization is disabled, but Cloud Server Mode remains available.",
+                tone="red",
+                badge_text="LOCAL BLOCKED",
+            )
+            self.next_btn.setText("Continue in Cloud Server Mode →")
+        elif not wsl.compliant or not ram_ok or not ok_docker:
+            reasons: list[str] = []
+            if not wsl.compliant:
+                reasons.append(f"WSL config can be upgraded to {rec_gb} GB")
+            if not ram_ok:
+                reasons.append(f"only {avail_gb:.1f} GB RAM currently available")
+            if not ok_docker:
+                reasons.append("Docker Desktop daemon is not reachable")
+            self.banner.set_banner(
+                "Action Needed: Environment Optimization Recommended",
+                " · ".join(reasons) + ". Apply the recommended WSL configuration or close heavy apps for peak 8B+ throughput.",
+                tone="amber",
+                badge_text="Warning",
+            )
+            self.next_btn.setText("Back to Select Model →" if self._is_settings else "Finish Setup & Select Model →")
+        else:
+            self.banner.set_banner(
+                "All Hardware, Storage & Container Checks Passed",
+                f"Adaptive WSL memory allocation is active ({rec_gb} GB on {total_gb} GB host RAM). Fast internal SSD and GPU runtime verified.",
+                tone="green",
+                badge_text="READY",
+            )
+            self.next_btn.setText("Back to Select Model →" if self._is_settings else "Finish Setup & Select Model →")
+
+        self.probe_completed.emit(rep)
+
+    def _on_apply_wsl(self) -> None:
+        if self._last_report is None:
+            return
+        hw = self._last_report.hardware
+        apply_wslconfig(hw.ram_total_bytes, hw.logical_cores)
+        self.run_probe_async()
+
+    @property
+    def last_report(self) -> HostProbeReport | None:
+        return self._last_report

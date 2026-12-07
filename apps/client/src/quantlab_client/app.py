@@ -13,7 +13,7 @@ from quantlab_core.requirements.planner import load_requirements_yaml
 from quantlab_client.services.docker_env import default_worker_image
 from quantlab_client.services.key_client import get_trusted_pubkey_hex
 from quantlab_client.ui.main_window import MainWindow
-from quantlab_client.ui.theme import DARK_QSS
+from quantlab_client.ui.theme import DARK_QSS, QuantLabStyle
 
 
 def _run_self_test(app: QApplication, out_path: Path | None) -> int:
@@ -56,6 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     args, qt_args = parser.parse_known_args(raw_argv)
 
     app = QApplication([sys.argv[0], *qt_args])
+    app.setStyle(QuantLabStyle("dark"))
     app.setStyleSheet(DARK_QSS)
     if args.self_test:
         return _run_self_test(app, args.self_test_out)
