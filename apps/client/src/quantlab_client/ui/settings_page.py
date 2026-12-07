@@ -22,6 +22,7 @@ from quantlab_client.services.github_notes import (
 )
 from quantlab_client.ui.api_key_section import ApiKeyPanel
 from quantlab_client.ui.components import (
+    Banner,
     Card,
     KVList,
     PageHeader,
@@ -42,6 +43,7 @@ class _AboutPanel(QWidget):
     back_to_env_clicked = Signal()
     back_to_model_clicked = Signal()
     check_updates_clicked = Signal()
+    update_now_clicked = Signal()
     github_version_fetched = Signal(str)
 
     _commit_loaded = Signal(object, str)  # LatestCommitNote | None, error_str
@@ -79,6 +81,19 @@ class _AboutPanel(QWidget):
         u_row.addWidget(self.check_update_btn)
         self.update_subcard.body_layout.addLayout(u_row)
         root.addWidget(self.update_subcard)
+
+        # Green banner shown when a verified newer release is available for this active API key
+        self.update_now_btn = make_button("Update", variant="success", small=True)
+        self.update_now_btn.clicked.connect(self.update_now_clicked.emit)
+        self.update_avail_banner = Banner(
+            "New Version Available",
+            "Click Update to download the verified release, install it, and re-open QuantLab.",
+            tone="green",
+            action_widget=self.update_now_btn,
+            parent=self,
+        )
+        root.addWidget(self.update_avail_banner)
+        self.update_avail_banner.hide()
 
         # What's New card — dynamically fetches latest commit caption & description from public quantlab repo
         notes_right = QWidget()
@@ -146,6 +161,21 @@ class _AboutPanel(QWidget):
 
         self._commit_loaded.connect(self._on_commit_loaded)
 
+    def set_update_available(self, new_version: str | None) -> None:
+        if new_version:
+            clean = new_version.strip().lstrip("v")
+            self.update_avail_banner.set_banner(
+                f"New Version Available — v{clean}",
+                "Click Update to download the signed release, install it, and re-open QuantLab automatically.",
+                tone="green",
+            )
+            self.update_now_btn.setText(f"Update to v{clean}")
+            self.update_subcard.hide()
+            self.update_avail_banner.show()
+        else:
+            self.update_avail_banner.hide()
+            self.update_subcard.show()
+
     def fetch_latest_commit_async(self) -> None:
         if self._loading_commit:
             return
@@ -206,6 +236,7 @@ class SettingsPage(QWidget):
     view_statistics_requested = Signal()
     back_to_model_requested = Signal()
     check_updates_requested = Signal()
+    update_now_requested = Signal()
     key_state_changed = Signal(str, str)
     export_dir_changed = Signal(str)
     github_version_fetched = Signal(str)
@@ -253,6 +284,7 @@ class SettingsPage(QWidget):
         self.about_panel.back_to_env_clicked.connect(lambda: self.select_tab("environment"))
         self.about_panel.back_to_model_clicked.connect(self.back_to_model_requested.emit)
         self.about_panel.check_updates_clicked.connect(self.check_updates_requested.emit)
+        self.about_panel.update_now_clicked.connect(self.update_now_requested.emit)
         self.about_panel.github_version_fetched.connect(self.github_version_fetched.emit)
 
         self._env_probed = False

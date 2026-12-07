@@ -467,3 +467,162 @@ def test_app_self_test_entrypoint(qapp: QApplication, tmp_path: Path) -> None:
     assert "awq" in data["codecs_loaded"]
     assert data["catalog_profiles"] >= 1
 
+
+def test_check_for_update_states(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    from quantlab_client.services.update_client import (
+        ReleaseManifest,
+        canonical_manifest_bytes,
+        check_for_update,
+    )
+
+    priv = Ed25519PrivateKey.generate()
+    pub_hex = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+
+    def _signed_payload(version: str, *, bad_sig: bool = False) -> dict[str, object]:
+        m = ReleaseManifest(
+            version=version,
+            asset_name=f"quantlab-client-{version}.zip",
+            asset_bytes=12345,
+            asset_sha256="a" * 64,
+            worker_image_digest="sha256:" + "b" * 64,
+            ed25519_sig="",
+        )
+        sig = priv.sign(canonical_manifest_bytes(m)).hex()
+        if bad_sig:
+            sig = "00" * 64
+        return {
+            "version": m.version,
+            "asset_name": m.asset_name,
+            "asset_bytes": m.asset_bytes,
+            "asset_sha256": m.asset_sha256,
+            "worker_image_digest": m.worker_image_digest,
+            "ed25519_sig": sig,
+        }
+
+    # 1. Missing API key
+    res_no_key = check_for_update("https://api.example", None, current_version="0.1.1", pubkey_hex=pub_hex)
+    assert res_no_key.status == "no_key"
+
+    # 2. Valid signed newer release -> available
+    def _ok_newer(url: str, headers: dict[str, str], timeout: float) -> httpx.Response:
+        return httpx.Response(200, json=_signed_payload("0.2.0"), request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", _ok_newer)
+    res_avail = check_for_update("https://api.example", "ql_live_test", current_version="0.1.1", pubkey_hex=pub_hex)
+    assert res_avail.status == "available"
+    assert res_avail.manifest is not None
+    assert res_avail.manifest.version == "0.2.0"
+
+    # 3. Same version -> up_to_date
+    def _ok_same(url: str, headers: dict[str, str], timeout: float) -> httpx.Response:
+        return httpx.Response(200, json=_signed_payload("0.1.1"), request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", _ok_same)
+    res_same = check_for_update("https://api.example", "ql_live_test", current_version="0.1.1", pubkey_hex=pub_hex)
+    assert res_same.status == "up_to_date"
+
+    # 4. Revoked key -> auth_error (401)
+    def _unauth(url: str, headers: dict[str, str], timeout: float) -> httpx.Response:
+        return httpx.Response(401, text="revoked key", request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", _unauth)
+    res_auth = check_for_update("https://api.example", "ql_live_revoked", current_version="0.1.1", pubkey_hex=pub_hex)
+    assert res_auth.status == "auth_error"
+    assert res_auth.status_code == 401
+
+    # 5. Downgrade -> tamper
+    def _downgrade(url: str, headers: dict[str, str], timeout: float) -> httpx.Response:
+        return httpx.Response(200, json=_signed_payload("0.1.0"), request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", _downgrade)
+    res_down = check_for_update("https://api.example", "ql_live_test", current_version="0.1.1", pubkey_hex=pub_hex)
+    assert res_down.status == "tamper"
+
+    # 6. Bad signature -> tamper
+    def _bad_sig(url: str, headers: dict[str, str], timeout: float) -> httpx.Response:
+        return httpx.Response(200, json=_signed_payload("0.2.0", bad_sig=True), request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", _bad_sig)
+    res_bad = check_for_update("https://api.example", "ql_live_test", current_version="0.1.1", pubkey_hex=pub_hex)
+    assert res_bad.status == "tamper"
+
+
+def test_apply_verified_update_and_relaunch_onedir_and_zip_slip(tmp_path: Path) -> None:
+    import os
+    import shutil
+    import zipfile
+
+    from quantlab_client.services.update_client import apply_verified_update_and_relaunch
+
+    install_dir = tmp_path / "quantlab-client-0.1.1-onedir"
+    install_dir.mkdir()
+    exe_name = "quantlab-client.exe" if os.name == "nt" else "quantlab-client"
+    (install_dir / exe_name).write_bytes(b"old-binary")
+
+    # 1. Zip-slip path traversal must be rejected
+    evil_zip = tmp_path / "evil.zip"
+    with zipfile.ZipFile(evil_zip, "w") as zf:
+        zf.writestr("../escape.txt", "pwned")
+    with pytest.raises(ValueError, match="Unsafe path"):
+        apply_verified_update_and_relaunch(
+            evil_zip,
+            current_pid=999999,
+            install_dir=install_dir,
+            launch_helper=False,
+        )
+
+    # 2. Valid --onedir zip generates swap + relaunch script cleanly
+    good_zip = tmp_path / "quantlab-client-0.2.0-onedir.zip"
+    with zipfile.ZipFile(good_zip, "w") as zf:
+        zf.writestr(f"quantlab-client-0.2.0-onedir/{exe_name}", b"new-binary")
+        zf.writestr("quantlab-client-0.2.0-onedir/_internal/build_version.txt", "0.2.0\n")
+
+    helper_path = apply_verified_update_and_relaunch(
+        good_zip,
+        current_pid=999999,
+        install_dir=install_dir,
+        launch_helper=False,
+    )
+    try:
+        assert helper_path.is_file()
+        script_text = helper_path.read_text(encoding="utf-8")
+        assert str(install_dir.resolve()) in script_text
+        assert exe_name in script_text
+    finally:
+        shutil.rmtree(helper_path.parent, ignore_errors=True)
+
+
+def test_auto_updater_dialog_available_and_offline(qapp: QApplication) -> None:
+    from quantlab_client.services.update_client import ReleaseManifest
+    from quantlab_client.ui.modals import AutoUpdaterDialog
+
+    manifest = ReleaseManifest(
+        version="0.2.0",
+        asset_name="quantlab-client-0.2.0-onedir.zip",
+        asset_bytes=52_428_800,
+        asset_sha256="a" * 64,
+        worker_image_digest="sha256:" + "b" * 64,
+        ed25519_sig="c" * 128,
+    )
+    dlg_avail = AutoUpdaterDialog(
+        current_version="0.1.1",
+        status="available",
+        manifest=manifest,
+        api_key="ql_live_test",
+    )
+    assert dlg_avail._update_btn.text() == "Update to v0.2.0"
+    assert dlg_avail._update_btn.isEnabled() is True
+    dlg_avail.close()
+
+    dlg_offline = AutoUpdaterDialog(
+        current_version="0.1.1",
+        status="offline",
+        error_detail="Connection refused",
+    )
+    assert "Unreachable" in dlg_offline.windowTitle()
+    dlg_offline.close()
+
+

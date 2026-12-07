@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import tempfile
+import threading
 from collections.abc import Sequence
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 import psutil
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -15,6 +18,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPlainTextEdit,
+    QProgressBar,
     QVBoxLayout,
     QWidget,
 )
@@ -22,6 +26,12 @@ from quantlab_core.report import verify_report_file
 
 from quantlab_client import get_app_version
 from quantlab_client.services.key_client import get_trusted_pubkey_hex
+from quantlab_client.services.update_client import (
+    DEFAULT_DL_BASE_URL,
+    ReleaseManifest,
+    apply_verified_update_and_relaunch,
+    download_verified_update,
+)
 from quantlab_client.ui.components import (
     Banner,
     Card,
@@ -227,20 +237,48 @@ class PostExamOfferDialog(StyledModalDialog):
 
 
 class AutoUpdaterDialog(StyledModalDialog):
-    """Screen 14: Key-Gated Auto-Updater modal (§7.2(4) & §8)."""
+    """Screen 14: Key-Gated Auto-Updater modal with live download, verify & relaunch (§7.2(4) & §8)."""
+
+    _dl_progress = Signal(int, int)  # downloaded_bytes, total_bytes
+    _dl_status = Signal(str)
+    _dl_finished = Signal(bool, str)  # ok, error_message
 
     def __init__(
         self,
         *,
         current_version: str | None = None,
-        status: str = "up_to_date",  # "available" | "up_to_date" | "no_key" | "auth_error" | "tamper"
-        manifest: dict[str, Any] | None = None,
+        status: str = "up_to_date",  # "available" | "up_to_date" | "no_key" | "auth_error" | "tamper" | "offline"
+        manifest: ReleaseManifest | dict[str, Any] | None = None,
+        api_key: str | None = None,
+        dl_base_url: str = DEFAULT_DL_BASE_URL,
         error_detail: str = "",
         parent: QWidget | None = None,
     ) -> None:
         current_version = current_version or get_app_version()
-        if status == "available" and manifest:
-            new_v = str(manifest.get("version", current_version))
+        self._current_version = current_version
+        self._api_key = api_key or ""
+        self._dl_base_url = dl_base_url
+        self._manifest_obj: ReleaseManifest | None = None
+        manifest_dict: dict[str, Any] | None = None
+        if isinstance(manifest, ReleaseManifest):
+            self._manifest_obj = manifest
+            manifest_dict = asdict(manifest)
+        elif isinstance(manifest, dict):
+            manifest_dict = manifest
+            try:
+                self._manifest_obj = ReleaseManifest(
+                    version=str(manifest["version"]),
+                    asset_name=str(manifest["asset_name"]),
+                    asset_bytes=int(manifest.get("asset_bytes", 0)),
+                    asset_sha256=str(manifest["asset_sha256"]),
+                    worker_image_digest=str(manifest.get("worker_image_digest", "")),
+                    ed25519_sig=str(manifest["ed25519_sig"]),
+                )
+            except (KeyError, ValueError, TypeError):
+                self._manifest_obj = None
+
+        if status == "available" and manifest_dict:
+            new_v = str(manifest_dict.get("version", current_version))
             title = f"QuantLab Update Available — v{new_v}"
             b_txt, b_tone = "Verified Release", "green"
         elif status == "auth_error":
@@ -252,17 +290,26 @@ class AutoUpdaterDialog(StyledModalDialog):
         elif status == "no_key":
             title = "Updates Locked — Local-Only Mode"
             b_txt, b_tone = "API Key Required", "muted"
+        elif status == "offline":
+            title = f"Update Server Unreachable — v{current_version}"
+            b_txt, b_tone = "Offline", "amber"
         else:
             title = f"QuantLab Software Updates — v{current_version}"
             b_txt, b_tone = "Up to Date", "green"
 
         super().__init__(title, badge_text=b_txt, badge_tone=b_tone, min_width=590, parent=parent)
         self.manage_key_requested = False
+        self.relaunch_requested = False
+        self._downloading = False
 
-        if status == "available" and manifest:
-            new_v = str(manifest.get("version", current_version))
-            sha = str(manifest.get("asset_sha256", ""))
-            w_dig = str(manifest.get("worker_image_digest", ""))
+        self._dl_progress.connect(self._on_dl_progress)
+        self._dl_status.connect(self._on_dl_status)
+        self._dl_finished.connect(self._on_dl_finished)
+
+        if status == "available" and manifest_dict:
+            new_v = str(manifest_dict.get("version", current_version))
+            sha = str(manifest_dict.get("asset_sha256", ""))
+            w_dig = str(manifest_dict.get("worker_image_digest", ""))
             kv = KVList(
                 [
                     ("Current → New", f"{current_version} → {new_v} (semver OK)"),
@@ -276,16 +323,39 @@ class AutoUpdaterDialog(StyledModalDialog):
             kv.set_value("Ed25519 Signature", "Valid (embedded release_signing pubkey)", tone="green")
             self.body_layout.addWidget(kv)
 
-            note = QLabel("Served securely with zero repository token exposure.")
+            self._progress_lbl = QLabel("")
+            self._progress_lbl.setObjectName("smallMuted")
+            self.body_layout.addWidget(self._progress_lbl)
+            self._progress_lbl.hide()
+
+            self._progress_bar = QProgressBar()
+            self._progress_bar.setRange(0, 100)
+            self._progress_bar.setValue(0)
+            self._progress_bar.setTextVisible(False)
+            self._progress_bar.setProperty("tone", "green")
+            self.body_layout.addWidget(self._progress_bar)
+            self._progress_bar.hide()
+
+            self._dl_err_box = QPlainTextEdit()
+            self._dl_err_box.setObjectName("errorCodeBlock")
+            self._dl_err_box.setReadOnly(True)
+            self._dl_err_box.setMaximumHeight(90)
+            self.body_layout.addWidget(self._dl_err_box)
+            self._dl_err_box.hide()
+
+            note = QLabel(
+                "Clicking Update downloads the signed release, verifies Ed25519 + SHA-256, installs it, and re-opens QuantLab automatically."
+            )
             note.setObjectName("smallMuted")
+            note.setWordWrap(True)
             self.body_layout.addWidget(note)
 
-            later_btn = make_button("Later")
-            later_btn.clicked.connect(self.reject)
-            dl_btn = make_button(f"Download & Install v{new_v}", variant="success")
-            dl_btn.clicked.connect(self.accept)
-            self.foot_layout.addWidget(later_btn)
-            self.foot_layout.addWidget(dl_btn)
+            self._later_btn = make_button("Later")
+            self._later_btn.clicked.connect(self.reject)
+            self._update_btn = make_button(f"Update to v{new_v}", variant="success")
+            self._update_btn.clicked.connect(self._on_start_update)
+            self.foot_layout.addWidget(self._later_btn)
+            self.foot_layout.addWidget(self._update_btn)
 
         elif status == "auth_error":
             b1 = Banner(
@@ -351,6 +421,18 @@ class AutoUpdaterDialog(StyledModalDialog):
             self.foot_layout.addWidget(close_btn)
             self.foot_layout.addWidget(manage_btn)
 
+        elif status == "offline":
+            b = Banner(
+                "Could Not Reach Update Server",
+                error_detail or "Unable to contact the QuantLab update server right now. Check your connection and try again.",
+                tone="amber",
+                badge_text="Offline",
+            )
+            self.body_layout.addWidget(b)
+            close_btn = make_button("Close", variant="primary")
+            close_btn.clicked.connect(self.reject)
+            self.foot_layout.addWidget(close_btn)
+
         else:
             b = Banner(
                 f"QuantLab v{current_version} is Up to Date",
@@ -362,6 +444,71 @@ class AutoUpdaterDialog(StyledModalDialog):
             close_btn = make_button("Done", variant="primary")
             close_btn.clicked.connect(self.accept)
             self.foot_layout.addWidget(close_btn)
+
+    def _on_start_update(self) -> None:
+        if self._downloading or self._manifest_obj is None:
+            return
+        if not self._api_key:
+            self._on_dl_finished(False, "No active API key found in keyring.")
+            return
+        self._downloading = True
+        self._update_btn.setEnabled(False)
+        self._later_btn.setEnabled(False)
+        self._dl_err_box.hide()
+        self._progress_lbl.setText(f"Downloading QuantLab v{self._manifest_obj.version}…")
+        self._progress_lbl.show()
+        self._progress_bar.setValue(0)
+        self._progress_bar.show()
+
+        manifest = self._manifest_obj
+        dl_url = self._dl_base_url
+        api_key = self._api_key
+        cur_ver = self._current_version
+
+        def _bg() -> None:
+            try:
+                dl_dir = Path(tempfile.mkdtemp(prefix="quantlab-dl-"))
+                asset_path = download_verified_update(
+                    dl_url,
+                    api_key,
+                    manifest,
+                    dl_dir,
+                    current_version=cur_ver,
+                    progress_cb=lambda done, total: self._dl_progress.emit(done, total),
+                )
+                self._dl_status.emit("Verified Ed25519 & SHA-256. Installing update and restarting…")
+                apply_verified_update_and_relaunch(asset_path)
+                self._dl_finished.emit(True, "")
+            except Exception as exc:  # noqa: BLE001
+                self._dl_finished.emit(False, str(exc))
+
+        threading.Thread(target=_bg, daemon=True, name="ql-update-install").start()
+
+    def _on_dl_progress(self, done: int, total: int) -> None:
+        if total > 0:
+            pct = min(100, max(0, round(100.0 * done / total)))
+            self._progress_bar.setValue(pct)
+            self._progress_lbl.setText(
+                f"Downloading… {done / (1024**2):.1f} / {total / (1024**2):.1f} MB ({pct}%)"
+            )
+        else:
+            self._progress_lbl.setText(f"Downloading… {done / (1024**2):.1f} MB")
+
+    def _on_dl_status(self, msg: str) -> None:
+        self._progress_bar.setValue(100)
+        self._progress_lbl.setText(msg)
+
+    def _on_dl_finished(self, ok: bool, err: str) -> None:
+        self._downloading = False
+        if ok:
+            self.relaunch_requested = True
+            self.accept()
+            return
+        self._update_btn.setEnabled(True)
+        self._later_btn.setEnabled(True)
+        self._progress_lbl.setText("Update halted.")
+        self._dl_err_box.setPlainText(f"[FAIL] {err}")
+        self._dl_err_box.show()
 
     def _on_manage_key(self) -> None:
         self.manage_key_requested = True

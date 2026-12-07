@@ -41,7 +41,12 @@ from quantlab_client.services.key_client import (
 )
 from quantlab_client.services.server_client import ServerClient
 from quantlab_client.services.update_client import (
+    DEFAULT_API_BASE_URL,
+    DEFAULT_DL_BASE_URL,
     ReleaseManifest,
+    UpdateCheckResult,
+    apply_verified_update_and_relaunch,
+    check_for_update,
     download_verified_update,
     fetch_latest_manifest,
     is_strictly_newer,
@@ -56,7 +61,9 @@ from quantlab_client.services.worker_launcher import (
 )
 
 __all__ = [
+    "DEFAULT_API_BASE_URL",
     "DEFAULT_DATA_VOLUME",
+    "DEFAULT_DL_BASE_URL",
     "DEFAULT_GPUCHECK_IMAGE",
     "DEFAULT_WORKER_IMAGE",
     "LICENSE_PUBKEY_HEX",
@@ -74,11 +81,14 @@ __all__ = [
     "ReleaseManifest",
     "ServerClient",
     "StoredJobRecord",
+    "UpdateCheckResult",
     "WorkerLauncher",
     "WslConfigCheck",
+    "apply_verified_update_and_relaunch",
     "apply_wslconfig",
     "build_docker_serve_cmd",
     "check_docker_available",
+    "check_for_update",
     "check_image_present",
     "check_wslconfig",
     "delete_api_key",

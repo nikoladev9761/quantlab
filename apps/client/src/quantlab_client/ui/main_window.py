@@ -5,11 +5,12 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
+import threading
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import (
     QApplication,
@@ -41,6 +42,13 @@ from quantlab_core.protocol import (
 
 from quantlab_client.services.docker_env import build_docker_serve_cmd
 from quantlab_client.services.job_store import JobStore, StoredJobRecord
+from quantlab_client.services.key_client import load_api_key
+from quantlab_client.services.update_client import (
+    DEFAULT_API_BASE_URL,
+    DEFAULT_DL_BASE_URL,
+    UpdateCheckResult,
+    check_for_update,
+)
 from quantlab_client.services.worker_launcher import ModelInspectionOutcome, WorkerLauncher
 from quantlab_client.ui.api_key_section import ApiKeyPanel
 from quantlab_client.ui.components import (
@@ -98,6 +106,8 @@ class _AutoSizeStackedWidget(QStackedWidget):
 class MainWindow(QMainWindow):
     """Top-level QuantLab v2.5 Desktop window matching quantlab_ui_mockup.html."""
 
+    _update_check_done = Signal(object, bool)  # UpdateCheckResult, open_dialog_when_done
+
     def __init__(
         self,
         *,
@@ -127,6 +137,8 @@ class MainWindow(QMainWindow):
         self._onboarding_mode = not self.job_store.is_setup_completed()
         self._api_key_state = "offline"
         self._current_version = APP_VERSION
+        self._latest_update_result: UpdateCheckResult | None = None
+        self._checking_updates = False
 
         self._active_outcome: ModelInspectionOutcome | None = None
         self._pre_exam: ExamReportCard | None = None
@@ -444,8 +456,9 @@ class MainWindow(QMainWindow):
         self.settings_page.view_statistics_requested.connect(lambda: self._navigate("statistics"))
         self.settings_page.back_to_model_requested.connect(lambda: self._navigate("model_select"))
         self.settings_page.check_updates_requested.connect(self._on_open_updater)
+        self.settings_page.update_now_requested.connect(self._on_open_updater)
         self.settings_page.export_dir_changed.connect(self._sync_export_dir)
-        self.settings_page.github_version_fetched.connect(self._on_github_version_fetched)
+        self._update_check_done.connect(self._on_update_check_done)
 
         # WorkerLauncher signals
         self.launcher.stage_started.connect(self.run_page.on_stage_started)
@@ -501,33 +514,111 @@ class MainWindow(QMainWindow):
         self.statistics_page.set_key_state(state)
         if state == "active":
             set_badge(self.api_key_pill, "API Key: Active", "green")
-            set_badge(self.update_pill, "Check Updates", "blue")
+            if (
+                self._latest_update_result is not None
+                and self._latest_update_result.status == "available"
+                and self._latest_update_result.manifest is not None
+            ):
+                ver = self._latest_update_result.manifest.version.lstrip("v")
+                set_badge(self.update_pill, f"Update v{ver} available", "green")
+                self.settings_page.about_panel.set_update_available(ver)
+            else:
+                set_badge(self.update_pill, "Check Updates", "blue")
+                self.settings_page.about_panel.set_update_available(None)
+                if os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+                    self._trigger_update_check(open_dialog=False)
         elif state == "revoked":
+            self._latest_update_result = None
+            self.settings_page.about_panel.set_update_available(None)
             set_badge(self.api_key_pill, "API Key: Revoked", "red")
             set_badge(self.update_pill, "Updates blocked", "red")
         else:
+            self._latest_update_result = None
+            self.settings_page.about_panel.set_update_available(None)
             set_badge(self.api_key_pill, "Local-Only (No Key)", "muted")
             set_badge(self.update_pill, "Updates Locked", "muted")
 
-    def _on_github_version_fetched(self, version: str) -> None:
-        clean = version.strip().lstrip("v")
-        if not clean:
+    def _trigger_update_check(self, *, open_dialog: bool) -> None:
+        if self._checking_updates:
             return
-        self._current_version = clean
-        self.title_ver_lbl.setText(f"v{clean}")
-        self.status_left.setText(f"QuantLab v{clean}")
+        api_key = load_api_key()
+        if not api_key:
+            if open_dialog:
+                self._show_updater_dialog(UpdateCheckResult(status="no_key"))
+            return
+        self._checking_updates = True
+        if open_dialog:
+            set_badge(self.update_pill, "Checking updates…", "blue")
+        cur_ver = self._current_version
 
-    def _on_open_updater(self) -> None:
-        if self._api_key_state == "revoked":
-            status = "auth_error"
-        elif self._api_key_state == "offline":
-            status = "no_key"
-        else:
-            status = "up_to_date"
-        dlg = AutoUpdaterDialog(current_version=self._current_version, status=status, parent=self)
+        def _bg() -> None:
+            res = check_for_update(
+                DEFAULT_API_BASE_URL,
+                api_key,
+                current_version=cur_ver,
+                timeout_s=6.0,
+            )
+            self._update_check_done.emit(res, open_dialog)
+
+        threading.Thread(target=_bg, daemon=True, name="ql-update-check").start()
+
+    def _on_update_check_done(self, res: object, open_dialog: bool) -> None:
+        self._checking_updates = False
+        if not isinstance(res, UpdateCheckResult):
+            return
+        self._latest_update_result = res
+        if res.status == "available" and res.manifest is not None:
+            ver = res.manifest.version.lstrip("v")
+            set_badge(self.update_pill, f"Update v{ver} available", "green")
+            self.settings_page.about_panel.set_update_available(ver)
+        elif res.status == "auth_error":
+            set_badge(self.update_pill, "Updates blocked", "red")
+            self.settings_page.about_panel.set_update_available(None)
+        elif res.status == "tamper":
+            set_badge(self.update_pill, "Update blocked", "red")
+            self.settings_page.about_panel.set_update_available(None)
+        elif self._api_key_state == "active":
+            set_badge(self.update_pill, "Check Updates", "blue")
+            self.settings_page.about_panel.set_update_available(None)
+
+        if open_dialog:
+            self._show_updater_dialog(res)
+
+    def _show_updater_dialog(self, res: UpdateCheckResult) -> None:
+        dlg = AutoUpdaterDialog(
+            current_version=self._current_version,
+            status=res.status,
+            manifest=res.manifest,
+            api_key=load_api_key(),
+            dl_base_url=DEFAULT_DL_BASE_URL,
+            error_detail=res.detail,
+            parent=self,
+        )
         dlg.exec()
         if dlg.manage_key_requested:
             self._open_settings_key()
+        elif dlg.relaunch_requested:
+            set_windows_sleep_inhibited(False)
+            self.launcher.shutdown(timeout_s=3.0)
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
+
+    def _on_open_updater(self) -> None:
+        if self._api_key_state == "revoked":
+            self._show_updater_dialog(UpdateCheckResult(status="auth_error"))
+            return
+        if self._api_key_state == "offline":
+            self._show_updater_dialog(UpdateCheckResult(status="no_key"))
+            return
+        if (
+            self._latest_update_result is not None
+            and self._latest_update_result.status == "available"
+            and self._latest_update_result.manifest is not None
+        ):
+            self._show_updater_dialog(self._latest_update_result)
+            return
+        self._trigger_update_check(open_dialog=True)
 
     def _open_wizard(self) -> None:
         dlg = SetupWizardDialog(self)
