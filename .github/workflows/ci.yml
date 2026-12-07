@@ -94,3 +94,10 @@ jobs:
             --out dist_smoke \
             --compile-binary \
             --worker-image-digest sha256:0000000000000000000000000000000000000000000000000000000000000000
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            EXE="dist_smoke/quantlab-client-0.1.0-ci-onedir/quantlab-client.exe"
+          else
+            EXE="dist_smoke/quantlab-client-0.1.0-ci-onedir/quantlab-client"
+          fi
+          QT_QPA_PLATFORM=offscreen "${EXE}" --self-test --self-test-out dist_smoke/selftest.json
+          cat dist_smoke/selftest.json

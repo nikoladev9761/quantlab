@@ -89,13 +89,17 @@ def validate_pubkeys_config(pubkeys_json: Path) -> dict[str, Any]:
 
     report_pub_bytes = bytes.fromhex(keys["report_attestation_pubkey_hex"])
     default_kid = f"ql-report-{hashlib.sha256(report_pub_bytes).hexdigest()[:12]}"
-    return {
+    out: dict[str, Any] = {
         "configured": True,
         "license_pubkey_hex": keys["license_pubkey_hex"],
         "report_attestation_pubkey_hex": keys["report_attestation_pubkey_hex"],
         "release_signing_pubkey_hex": keys["release_signing_pubkey_hex"],
         "report_key_id": str(raw.get("report_key_id") or default_kid),
     }
+    worker_img = str(raw.get("worker_image", "")).strip()
+    if worker_img:
+        out["worker_image"] = worker_img
+    return out
 
 
 def _detect_lgpl_component_metadata() -> dict[str, Any]:

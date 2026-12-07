@@ -23,9 +23,18 @@ _GIB = 1024**3
 
 
 def default_worker_image() -> str:
-    """Resolve worker image ref (supporting pinned @sha256:... via QUANTLAB_WORKER_IMAGE)."""
+    """Resolve worker image ref (env override > stamped release config > dev default)."""
     env_img = os.environ.get("QUANTLAB_WORKER_IMAGE", "").strip()
-    return env_img or DEFAULT_WORKER_IMAGE
+    if env_img:
+        return env_img
+    from quantlab_client.services.key_client import _load_embedded_pubkeys
+
+    embedded = _load_embedded_pubkeys()
+    if embedded.get("configured") is True:
+        stamped_img = str(embedded.get("worker_image", "")).strip()
+        if stamped_img:
+            return stamped_img
+    return DEFAULT_WORKER_IMAGE
 
 
 def aligned_docker_shm_bytes(ram_limit_bytes: int) -> int:

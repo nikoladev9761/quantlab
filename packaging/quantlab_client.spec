@@ -63,7 +63,7 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    console=False,
+    console=os.environ.get("QUANTLAB_PYI_CONSOLE", "").strip() == "1",
 )
 
 coll = COLLECT(

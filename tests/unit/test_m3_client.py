@@ -445,3 +445,18 @@ for line in sys.stdin:
         probe_timer.stop()
         win.launcher.shutdown(timeout_s=2.0)
         win.close()
+
+
+def test_app_self_test_entrypoint(qapp: QApplication, tmp_path: Path) -> None:
+    from quantlab_client.app import _run_self_test
+
+    out_json = tmp_path / "self_test.json"
+    rc = _run_self_test(qapp, out_json)
+    assert rc == 0
+    data = json.loads(out_json.read_text(encoding="utf-8"))
+    assert data["ok"] is True
+    assert "fp8" in data["codecs_loaded"]
+    assert "gguf" in data["codecs_loaded"]
+    assert "awq" in data["codecs_loaded"]
+    assert data["catalog_profiles"] >= 1
+
