@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
 from quantlab_client import get_app_version
 from quantlab_client.ui.api_key_section import ApiKeyPanel
 from quantlab_client.ui.components import (
-    Banner,
     Card,
     KVList,
     PageHeader,

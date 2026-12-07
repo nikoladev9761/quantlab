@@ -23,15 +23,15 @@ from quantlab_client.ui.verdict_panel import VerdictPanel
 from quantlab_client.ui.wizard_dialog import SetupWizardDialog
 
 __all__ = [
+    "DARK_QSS",
+    "LIGHT_QSS",
     "ApiKeyPanel",
     "AutoUpdaterDialog",
     "CancelConfirmDialog",
     "CertVerifierDialog",
-    "DARK_QSS",
     "EnvironmentPanel",
     "ExamComparisonViewWidget",
     "ExamScoreCardWidget",
-    "LIGHT_QSS",
     "MainWindow",
     "ModelPage",
     "PostExamOfferDialog",

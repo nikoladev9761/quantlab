@@ -15,7 +15,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPlainTextEdit,
-    QPushButton,
     QVBoxLayout,
     QWidget,
 )
@@ -29,8 +28,6 @@ from quantlab_client.ui.components import (
     KVList,
     make_badge,
     make_button,
-    repolish,
-    set_badge,
 )
 
 

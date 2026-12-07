@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtWidgets import QVBoxLayout, QWidget
+from PySide6.QtWidgets import QWidget
 
 from quantlab_client.ui.components import make_button
 from quantlab_client.ui.environment_section import EnvironmentPanel
