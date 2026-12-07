@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -12,6 +14,12 @@ from PySide6.QtWidgets import (
 )
 
 from quantlab_client import get_app_version
+from quantlab_client.services.github_notes import (
+    PUBLIC_GITHUB_OWNER,
+    PUBLIC_GITHUB_REPO,
+    LatestCommitNote,
+    fetch_latest_public_commit,
+)
 from quantlab_client.ui.api_key_section import ApiKeyPanel
 from quantlab_client.ui.components import (
     Card,
@@ -21,6 +29,7 @@ from quantlab_client.ui.components import (
     make_badge,
     make_button,
     repolish,
+    set_badge,
 )
 from quantlab_client.ui.environment_section import EnvironmentPanel
 
@@ -33,20 +42,25 @@ class _AboutPanel(QWidget):
     back_to_env_clicked = Signal()
     back_to_model_clicked = Signal()
     check_updates_clicked = Signal()
+    github_version_fetched = Signal(str)
+
+    _commit_loaded = Signal(object, str)  # LatestCommitNote | None, error_str
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("pageRoot")
+        self._loading_commit = False
+        self._display_version = APP_VERSION
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(12)
 
-        ver_badge = make_badge(f"v{APP_VERSION}", "blue")
+        self.ver_badge = make_badge(f"v{self._display_version}", "blue")
         self.header = PageHeader(
             "Settings — About QuantLab",
             "Release notes, software updates, and developer contact details.",
-            right_widget=ver_badge,
+            right_widget=self.ver_badge,
         )
         root.addWidget(self.header)
 
@@ -66,30 +80,49 @@ class _AboutPanel(QWidget):
         self.update_subcard.body_layout.addLayout(u_row)
         root.addWidget(self.update_subcard)
 
-        # What's New card
-        notes_card = Card(
-            f"What's New in v{APP_VERSION} (Current Version)",
-            right_widget=make_badge("2026-12-07", "muted"),
+        # What's New card — dynamically fetches latest commit caption & description from public quantlab repo
+        notes_right = QWidget()
+        nr_row = QHBoxLayout(notes_right)
+        nr_row.setContentsMargins(0, 0, 0, 0)
+        nr_row.setSpacing(6)
+        self.commit_meta_badge = make_badge(f"{PUBLIC_GITHUB_OWNER}/{PUBLIC_GITHUB_REPO}", "muted")
+        self.refresh_notes_btn = make_button("Refresh", small=True)
+        self.refresh_notes_btn.clicked.connect(self.fetch_latest_commit_async)
+        nr_row.addWidget(self.commit_meta_badge)
+        nr_row.addWidget(self.refresh_notes_btn)
+
+        self.notes_card = Card(
+            f"What's New in v{APP_VERSION}",
+            right_widget=notes_right,
         )
-        bullets = QLabel(
-            "• <b>Pre-Run Simulation:</b> 15-second live GPU geometry probe for tight execution time estimates.<br>"
-            "• <b>Unified Model Exam:</b> Compare 1.0–10.0 topic scores and model size before vs. after optimization.<br>"
-            "• <b>Cloud Server &amp; Signed Certificates:</b> Hybrid optimization recipes and Ed25519 cryptographic verification.<br>"
-            "• <b>Adaptive WSL Memory Policy:</b> Automatic safe RAM allocation and low-wear sequential SSD writes."
-        )
-        bullets.setObjectName("smallMuted")
-        bullets.setWordWrap(True)
-        bullets.setTextFormat(Qt.TextFormat.RichText)
-        notes_card.body_layout.addWidget(bullets)
-        root.addWidget(notes_card)
+        self.commit_caption_lbl = QLabel("Loading latest notes from GitHub…")
+        self.commit_caption_lbl.setObjectName("strongText")
+        self.commit_caption_lbl.setWordWrap(True)
+        self.commit_caption_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+
+        self.commit_desc_lbl = QLabel("")
+        self.commit_desc_lbl.setObjectName("smallMuted")
+        self.commit_desc_lbl.setWordWrap(True)
+        self.commit_desc_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+
+        self.notes_card.body_layout.addWidget(self.commit_caption_lbl)
+        self.notes_card.body_layout.addWidget(self.commit_desc_lbl)
+        self.commit_desc_lbl.hide()
+        root.addWidget(self.notes_card)
 
         # Developer & Contact card (matches mockup Screen 13 About)
         dev_card = Card("Developer & Contact")
         dev_name = QLabel("QuantLab Team")
         dev_name.setObjectName("strongText")
-        email_lbl = QLabel('<a href="mailto:contact@quantlab.example" style="color:#38bdf8;text-decoration:none;">contact@quantlab.example</a>')
+        email_lbl = QLabel(
+            '<a href="mailto:contact@quantlab.example" style="color:#38bdf8;text-decoration:none;">'
+            "contact@quantlab.example</a>"
+        )
         email_lbl.setOpenExternalLinks(True)
-        linkedin_lbl = QLabel('<a href="https://www.linkedin.com/in/quantlab-developer" style="color:#38bdf8;text-decoration:underline;">linkedin.com/in/quantlab-developer</a>')
+        linkedin_lbl = QLabel(
+            '<a href="https://www.linkedin.com/in/quantlab-developer" style="color:#38bdf8;text-decoration:underline;">'
+            "linkedin.com/in/quantlab-developer</a>"
+        )
         linkedin_lbl.setOpenExternalLinks(True)
         dev_kv = KVList(
             [
@@ -111,6 +144,61 @@ class _AboutPanel(QWidget):
         root.addWidget(ScreenActions(self.back_env_btn, [self.back_model_btn]))
         root.addStretch()
 
+        self._commit_loaded.connect(self._on_commit_loaded)
+
+    def fetch_latest_commit_async(self) -> None:
+        if self._loading_commit:
+            return
+        self._loading_commit = True
+        self.refresh_notes_btn.setEnabled(False)
+        self.refresh_notes_btn.setText("Loading…")
+
+        def _bg() -> None:
+            try:
+                note = fetch_latest_public_commit(timeout_s=5.0)
+                self._commit_loaded.emit(note, "")
+            except Exception as exc:  # noqa: BLE001
+                self._commit_loaded.emit(None, str(exc))
+
+        threading.Thread(target=_bg, daemon=True, name="ql-github-notes").start()
+
+    def _on_commit_loaded(self, note: object, err: str) -> None:
+        self._loading_commit = False
+        self.refresh_notes_btn.setEnabled(True)
+        self.refresh_notes_btn.setText("Refresh")
+
+        if isinstance(note, LatestCommitNote):
+            ver_display = note.latest_version or f"v{APP_VERSION}"
+            ver_clean = ver_display.lstrip("v")
+            self._display_version = ver_clean
+            set_badge(self.ver_badge, f"v{ver_clean}", "blue")
+            self.update_note.setText(
+                f"You are running <b>QuantLab v{ver_clean}</b>. Click to check if a newer signed release is available."
+            )
+            if self.notes_card.title_lbl is not None:
+                self.notes_card.title_lbl.setText(f"What's New in v{ver_clean}")
+            meta_parts = [p for p in (note.date, note.sha_short) if p]
+            set_badge(
+                self.commit_meta_badge,
+                " · ".join(meta_parts) if meta_parts else PUBLIC_GITHUB_REPO,
+                "blue",
+            )
+            self.commit_caption_lbl.setText(note.caption or "(Untitled commit)")
+            if note.description:
+                self.commit_desc_lbl.setText(note.description)
+                self.commit_desc_lbl.show()
+            else:
+                self.commit_desc_lbl.setText("No additional commit description.")
+                self.commit_desc_lbl.show()
+            self.github_version_fetched.emit(ver_clean)
+        else:
+            set_badge(self.commit_meta_badge, "Offline", "muted")
+            self.commit_caption_lbl.setText(f"QuantLab v{APP_VERSION} ({PUBLIC_GITHUB_OWNER}/{PUBLIC_GITHUB_REPO})")
+            self.commit_desc_lbl.setText(
+                f"Could not fetch latest commit from GitHub right now ({err[:120]}). Click Refresh when online."
+            )
+            self.commit_desc_lbl.show()
+
 
 class SettingsPage(QWidget):
     """Screen 13: Settings container with pill sub-navigation (API Key | Environment | About)."""
@@ -120,6 +208,7 @@ class SettingsPage(QWidget):
     check_updates_requested = Signal()
     key_state_changed = Signal(str, str)
     export_dir_changed = Signal(str)
+    github_version_fetched = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -164,8 +253,10 @@ class SettingsPage(QWidget):
         self.about_panel.back_to_env_clicked.connect(lambda: self.select_tab("environment"))
         self.about_panel.back_to_model_clicked.connect(self.back_to_model_requested.emit)
         self.about_panel.check_updates_clicked.connect(self.check_updates_requested.emit)
+        self.about_panel.github_version_fetched.connect(self.github_version_fetched.emit)
 
         self._env_probed = False
+        self._about_loaded = False
         self.select_tab("api_key")
 
     def select_tab(self, tab: str) -> None:
@@ -182,3 +273,6 @@ class SettingsPage(QWidget):
         if tab == "environment" and not self._env_probed:
             self._env_probed = True
             self.env_panel.run_probe_async()
+        elif tab == "about" and not self._about_loaded:
+            self._about_loaded = True
+            self.about_panel.fetch_latest_commit_async()

@@ -14,6 +14,12 @@ PUBKEYS_SRC = Path(
         str(CLIENT_SRC / "quantlab_client" / "services" / "embedded_pubkeys.json"),
     )
 )
+BUILD_VERSION_SRC = Path(
+    os.environ.get(
+        "QUANTLAB_BUILD_VERSION_FILE",
+        str(CLIENT_SRC / "quantlab_client" / "services" / "build_version.txt"),
+    )
+)
 
 a = Analysis(
     [str(CLIENT_SRC / "quantlab_client" / "app.py")],
@@ -23,6 +29,7 @@ a = Analysis(
         (str(ROOT / "LICENSE"), "."),
         (str(ROOT / "NOTICE"), "."),
         (str(PUBKEYS_SRC), "quantlab_client/services"),
+        (str(BUILD_VERSION_SRC), "quantlab_client/services"),
         (str(CORE_SRC / "quantlab_core" / "requirements" / "estimates.yaml"), "quantlab_core/requirements"),
         (str(CORE_SRC / "quantlab_core" / "requirements" / "machine_catalog.yaml"), "quantlab_core/requirements"),
         (str(CORE_SRC / "quantlab_core" / "report" / "templates"), "quantlab_core/report/templates"),

@@ -163,8 +163,11 @@ def build_release_bundle(
         pyi_tmp.mkdir(parents=True, exist_ok=True)
         try:
             env = dict(os.environ)
+            staged_ver_path = (pyi_tmp / "build_version.txt").resolve()
+            staged_ver_path.write_text(f"{norm_version}\n", encoding="utf-8")
+            env["QUANTLAB_BUILD_VERSION_FILE"] = str(staged_ver_path)
             if stamped_pubkeys is not None:
-                staged_pub_path = pyi_tmp / "embedded_pubkeys.json"
+                staged_pub_path = (pyi_tmp / "embedded_pubkeys.json").resolve()
                 staged_pub_path.write_text(
                     json.dumps(stamped_pubkeys, indent=2, sort_keys=True) + "\n",
                     encoding="utf-8",
@@ -369,9 +372,29 @@ def build_release_bundle(
     return result
 
 
+def _detect_latest_git_tag() -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "tag", "-l", "--sort=-v:refname"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                tag = line.strip().lstrip("v")
+                if tag:
+                    return tag
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "0.1.0"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build QuantLab desktop release bundle")
-    parser.add_argument("--version", required=True)
+    parser.add_argument("--version", default=None)
     parser.add_argument("--out", type=Path, default=REPO_ROOT / "dist")
     parser.add_argument("--worker-image-digest", required=True)
     parser.add_argument("--signing-key-hex", default=None)
@@ -382,8 +405,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sign-cmd", default=None)
     parser.add_argument("--build-installer", action="store_true", default=False)
     args = parser.parse_args(argv)
+    eff_version = args.version or _detect_latest_git_tag()
     res = build_release_bundle(
-        version=args.version,
+        version=eff_version,
         output_dir=args.out,
         worker_image_digest=args.worker_image_digest,
         signing_key_hex=args.signing_key_hex,

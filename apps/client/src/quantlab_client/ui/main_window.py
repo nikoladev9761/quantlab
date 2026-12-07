@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 import uuid
 from collections.abc import Callable, Sequence
@@ -125,6 +126,7 @@ class MainWindow(QMainWindow):
         self._theme_mode: ThemeMode = "dark"
         self._onboarding_mode = not self.job_store.is_setup_completed()
         self._api_key_state = "offline"
+        self._current_version = APP_VERSION
 
         self._active_outcome: ModelInspectionOutcome | None = None
         self._pre_exam: ExamReportCard | None = None
@@ -230,6 +232,11 @@ class MainWindow(QMainWindow):
         self._on_stack_changed(self.stack.currentIndex())
         self._sync_key_badges(self.settings_page.api_key_panel.current_state)
 
+        # Pull latest version & notes asynchronously from public GitHub quantlab repo (skip in headless offscreen tests)
+        if os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+            self.settings_page._about_loaded = True
+            self.settings_page.about_panel.fetch_latest_commit_async()
+
     def _build_titlebar(self) -> QFrame:
         bar = QFrame()
         bar.setObjectName("qtTitlebar")
@@ -246,12 +253,12 @@ class MainWindow(QMainWindow):
         title = QLabel("QuantLab Desktop")
         title.setObjectName("qtTitleText")
 
-        ver = QLabel(f"v{APP_VERSION}")
-        ver.setObjectName("qtTitleVer")
+        self.title_ver_lbl = QLabel(f"v{APP_VERSION}")
+        self.title_ver_lbl.setObjectName("qtTitleVer")
 
         row.addWidget(logo)
         row.addWidget(title)
-        row.addWidget(ver)
+        row.addWidget(self.title_ver_lbl)
         row.addStretch()
 
         self.api_key_pill = make_badge_button("Local-Only (No Key)", "muted")
@@ -438,6 +445,7 @@ class MainWindow(QMainWindow):
         self.settings_page.back_to_model_requested.connect(lambda: self._navigate("model_select"))
         self.settings_page.check_updates_requested.connect(self._on_open_updater)
         self.settings_page.export_dir_changed.connect(self._sync_export_dir)
+        self.settings_page.github_version_fetched.connect(self._on_github_version_fetched)
 
         # WorkerLauncher signals
         self.launcher.stage_started.connect(self.run_page.on_stage_started)
@@ -501,6 +509,14 @@ class MainWindow(QMainWindow):
             set_badge(self.api_key_pill, "Local-Only (No Key)", "muted")
             set_badge(self.update_pill, "Updates Locked", "muted")
 
+    def _on_github_version_fetched(self, version: str) -> None:
+        clean = version.strip().lstrip("v")
+        if not clean:
+            return
+        self._current_version = clean
+        self.title_ver_lbl.setText(f"v{clean}")
+        self.status_left.setText(f"QuantLab v{clean}")
+
     def _on_open_updater(self) -> None:
         if self._api_key_state == "revoked":
             status = "auth_error"
@@ -508,7 +524,7 @@ class MainWindow(QMainWindow):
             status = "no_key"
         else:
             status = "up_to_date"
-        dlg = AutoUpdaterDialog(current_version=APP_VERSION, status=status, parent=self)
+        dlg = AutoUpdaterDialog(current_version=self._current_version, status=status, parent=self)
         dlg.exec()
         if dlg.manage_key_requested:
             self._open_settings_key()
