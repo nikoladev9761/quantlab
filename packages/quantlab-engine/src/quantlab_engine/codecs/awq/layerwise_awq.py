@@ -489,26 +489,67 @@ def prepare_folded_awq_layer(
     return mod_w
 
 
-def build_awq_quant_config(option: TensorQuantOption) -> dict[str, Any]:
-    """Return HF compressed-tensors WNA16 pack-quantized quantization_config block."""
+def _awq_weights_spec(option: TensorQuantOption) -> dict[str, Any]:
     bits = 8 if round(option.bits_per_weight) >= 8 else 4
+    return {
+        "num_bits": bits,
+        "type": "int",
+        "symmetric": bits == 8,
+        "strategy": "channel" if bits == 8 else "group",
+        "group_size": None if bits == 8 else (option.group_size or 128),
+    }
+
+
+def _awq_spec_key(option: TensorQuantOption) -> tuple[int, bool, str, int | None]:
+    spec = _awq_weights_spec(option)
+    return (
+        int(spec["num_bits"]),
+        bool(spec["symmetric"]),
+        str(spec["strategy"]),
+        spec["group_size"],
+    )
+
+
+def build_awq_quant_config(
+    option: TensorQuantOption,
+    *,
+    tensor_options: Mapping[str, TensorQuantOption] | None = None,
+) -> dict[str, Any]:
+    """Return HF compressed-tensors WNA16 pack-quantized config supporting mixed per-tensor groups."""
+    default_key = _awq_spec_key(option)
+    config_groups: dict[str, Any] = {
+        "group_0": {
+            "targets": ["Linear"],
+            "weights": _awq_weights_spec(option),
+        }
+    }
+
+    if tensor_options:
+        by_spec: dict[tuple[int, bool, str, int | None], tuple[TensorQuantOption, list[str]]] = {}
+        for tname, opt in sorted(tensor_options.items()):
+            if tname == "*" or not is_awq_quantizable_tensor(tname):
+                continue
+            skey = _awq_spec_key(opt)
+            if skey == default_key:
+                continue
+            mod_name = tname.removesuffix(".weight")
+            if skey not in by_spec:
+                by_spec[skey] = (opt, [mod_name])
+            else:
+                by_spec[skey][1].append(mod_name)
+
+        for idx, (_skey, (opt, mod_targets)) in enumerate(sorted(by_spec.items()), start=1):
+            config_groups[f"group_{idx}"] = {
+                "targets": sorted(set(mod_targets)),
+                "weights": _awq_weights_spec(opt),
+            }
+
     return {
         "quant_method": "compressed-tensors",
         "format": "pack-quantized",
         "quantization_status": "compressed",
         "ignore": ["lm_head", "re:.*embed_tokens.*", "re:.*norm.*"],
-        "config_groups": {
-            "group_0": {
-                "targets": ["Linear"],
-                "weights": {
-                    "num_bits": bits,
-                    "type": "int",
-                    "symmetric": bits == 8,
-                    "strategy": "channel" if bits == 8 else "group",
-                    "group_size": None if bits == 8 else (option.group_size or 128),
-                },
-            }
-        },
+        "config_groups": config_groups,
     }
 
 
@@ -605,7 +646,9 @@ def run_layerwise_awq(
         cfg_path = out_dir / "config.json"
         if cfg_path.exists():
             cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            cfg["quantization_config"] = build_awq_quant_config(option)
+            cfg["quantization_config"] = build_awq_quant_config(
+                option, tensor_options=tensor_options
+            )
             cfg_part = out_dir / ".config.json.part"
             cfg_part.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
             os_replace_with_retry(cfg_part, cfg_path)

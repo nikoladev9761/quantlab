@@ -343,8 +343,16 @@ class PipelineRunner:
             )
         )
         t_prof = time.monotonic()
-        profiler = UnifiedModelProfiler(self.scratch_root / "profiler_cache")
-        assets = profiler.profile(model_dir, topo, self.hardware, test_mode=job.test_mode)
+        profiler = UnifiedModelProfiler(
+            self.scratch_root / "profiler_cache", data_dir=self.scratch_root
+        )
+        assets = profiler.profile(
+            model_dir,
+            topo,
+            self.hardware,
+            data_dir=self.scratch_root,
+            test_mode=job.test_mode,
+        )
         prof_actual = max(0.05, time.monotonic() - t_prof)
         if eff_limit is None and prof_pred > 0:
             ewma.observe("profiler", prof_actual, prof_pred)

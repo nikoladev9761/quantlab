@@ -212,46 +212,65 @@ def stream_gguf_dequant_layers(
     gguf_path: Path,
     topo: ModelTopology,
 ) -> Iterator[LayerWeightBatch]:
-    """Stream dequantized working-dtype BF16 layers directly from GGUF in RAM (0 B W_dequant on disk)."""
+    """Stream dequantized working-dtype BF16 layers 1 layer at a time from GGUF (0 whole-model RAM buffer)."""
+    import torch
+
     gguf = ensure_gguf_py()
     reader = gguf.GGUFReader(str(gguf_path), "r")
     needs_unpermute = topo.arch.arch_family in ("llama", "mistral", "mixtral")
-    grouped: dict[str, dict[str, Any]] = {}
-    grouped_sha: dict[str, dict[str, str]] = {}
 
+    # Pass 1: group lightweight tensor metadata handles only (zero dequantization / zero RAM bloat)
+    grouped_refs: dict[str, list[tuple[str, Any]]] = {}
     for t in reader.tensors:
         gkey, hf_name = gguf_tensor_name_to_hf(t.name)
-        if t.tensor_type in (gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.F16, gguf.GGMLQuantizationType.BF16):
-            if t.tensor_type == gguf.GGMLQuantizationType.BF16:
-                import torch
-                arr = torch.from_numpy(np.array(t.data, copy=True)).view(torch.bfloat16).float().numpy()
-            else:
-                arr = np.array(t.data, dtype=np.float32, copy=True)
-        else:
-            arr = gguf.quants.dequantize(t.data, t.tensor_type).astype(np.float32, copy=False)
-
-        if needs_unpermute:
-            if hf_name.endswith(("q_proj.weight", "q_proj.bias")):
-                arr = unpermute_llama_qk(arr, topo.arch.num_attention_heads, topo.arch.head_dim)
-            elif hf_name.endswith(("k_proj.weight", "k_proj.bias")):
-                arr = unpermute_llama_qk(arr, topo.arch.num_key_value_heads, topo.arch.head_dim)
-
-        h = hashlib.sha256()
-        t_shape = tuple(int(x) for x in t.shape)
-        h.update(f"{t.tensor_type.name}:{t_shape}:".encode())
-        h.update(bytes(t.data))
-
-        grouped.setdefault(gkey, {})[hf_name] = audit_and_cast_bf16(hf_name, arr)
-        grouped_sha.setdefault(gkey, {})[t.name] = h.hexdigest()
+        grouped_refs.setdefault(gkey, []).append((hf_name, t))
 
     ordered_keys = (
-        (["embed"] if "embed" in grouped else [])
-        + sorted(k for k in grouped if k.startswith("layer."))
-        + (["tail"] if "tail" in grouped else [])
+        (["embed"] if "embed" in grouped_refs else [])
+        + sorted(k for k in grouped_refs if k.startswith("layer."))
+        + (["tail"] if "tail" in grouped_refs else [])
+        + (["other"] if "other" in grouped_refs else [])
     )
+
+    # Pass 2: dequantize and yield strictly ONE layer group at a time (~400 MiB peak on 13B vs ~26 GiB)
     for gkey in ordered_keys:
+        layer_tensors: dict[str, Any] = {}
+        layer_sha: dict[str, str] = {}
+        for hf_name, t in grouped_refs[gkey]:
+            if t.tensor_type in (
+                gguf.GGMLQuantizationType.F32,
+                gguf.GGMLQuantizationType.F16,
+                gguf.GGMLQuantizationType.BF16,
+            ):
+                if t.tensor_type == gguf.GGMLQuantizationType.BF16:
+                    arr = (
+                        torch.from_numpy(np.array(t.data, copy=True))
+                        .view(torch.bfloat16)
+                        .float()
+                        .numpy()
+                    )
+                else:
+                    arr = np.array(t.data, dtype=np.float32, copy=True)
+            else:
+                arr = gguf.quants.dequantize(t.data, t.tensor_type).astype(np.float32, copy=False)
+
+            if needs_unpermute:
+                if hf_name.endswith(("q_proj.weight", "q_proj.bias")):
+                    arr = unpermute_llama_qk(arr, topo.arch.num_attention_heads, topo.arch.head_dim)
+                elif hf_name.endswith(("k_proj.weight", "k_proj.bias")):
+                    arr = unpermute_llama_qk(arr, topo.arch.num_key_value_heads, topo.arch.head_dim)
+
+            h = hashlib.sha256()
+            t_shape = tuple(int(x) for x in t.shape)
+            h.update(f"{t.tensor_type.name}:{t_shape}:".encode())
+            h.update(bytes(t.data))
+
+            layer_tensors[hf_name] = audit_and_cast_bf16(hf_name, arr)
+            layer_sha[t.name] = h.hexdigest()
+            del arr
+
         yield LayerWeightBatch(
             layer_name=gkey,
-            tensors=grouped[gkey],
-            compressed_sha256=grouped_sha[gkey],
+            tensors=layer_tensors,
+            compressed_sha256=layer_sha,
         )

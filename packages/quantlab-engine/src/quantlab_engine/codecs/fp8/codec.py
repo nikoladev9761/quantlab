@@ -43,13 +43,18 @@ from quantlab_engine.codecs.base_helpers import (
     tensor_sha256,
 )
 from quantlab_engine.codecs.fp8.quantizer import (
+    _maybe_transform_endpoints,
     _maybe_transform_layer_weights,
     assert_fp8_dir_matches_digests,
     compute_fp8_digests_in_ram,
+    fp8_compute_device,
     is_fp8_quantizable_tensor,
     quantize_fp8_to_dir,
     quantize_tensor_fp8_dynamic,
 )
+
+# In-RAM registry storing diag_hessian for DigestVerifiedRecipeHandle transform re-emission (§3.2)
+_FP8_DIGEST_META_STORE: dict[str, dict[str, Any]] = {}
 
 
 class FP8Codec(QuantCodec):
@@ -208,14 +213,24 @@ class FP8Codec(QuantCodec):
             transform=recipe.transform,
             diag_hessian=assets.diag_hessian,
         )
+        ref_id = f"fp8:{ctx.job_id}:{ctx.candidate_id}"
+        _FP8_DIGEST_META_STORE[ref_id] = {
+            "diag_hessian": assets.diag_hessian,
+        }
         return DigestVerifiedRecipeHandle(
             codec_id=self.codec_id,
             variant_id=recipe.variant_id,
             recipe=recipe,
             per_tensor_compressed_sha256=digests,
-            cached_quant_params_ref=f"fp8:{ctx.candidate_id}",
+            cached_quant_params_ref=ref_id,
             estimated_bytes=int(topo.param_count * 1.05),
         )
+
+    def release_quantized(self, candidate: RawCandidateHandle) -> None:
+        """Evict cached FP8 DigestVerifiedRecipeHandle metadata once a track finishes."""
+        ref = getattr(candidate, "cached_quant_params_ref", None)
+        if ref:
+            _FP8_DIGEST_META_STORE.pop(ref, None)
 
     def run_cheap_screens(
         self,
@@ -242,7 +257,7 @@ class FP8Codec(QuantCodec):
             try:
                 from quantlab_engine.eval_daemon.kld_eval import evaluate_candidate_kld
 
-                kld_val = evaluate_candidate_kld(self, candidate, topo, assets)
+                kld_val = evaluate_candidate_kld(self, candidate, topo, assets, hw=ctx.hardware)
                 measurements.append(
                     ScreenMeasurement(
                         kind="kld",
@@ -295,15 +310,33 @@ class FP8Codec(QuantCodec):
         model_dir = Path(topo.source_path)
         expected = candidate.per_tensor_compressed_sha256
         transform = candidate.recipe.transform
+        meta = _FP8_DIGEST_META_STORE.get(candidate.cached_quant_params_ref or "", {})
+        diag_h = meta.get("diag_hessian")
+        dev = fp8_compute_device()
+        orig_embed_cache: dict[str, Any] = {}
         for gkey, raw_weights in iter_safetensors_layers(model_dir, topo, cast_fp32_to_bf16=True):
-            weights = _maybe_transform_layer_weights(
-                gkey, raw_weights, topo=topo, transform=transform
-            )
+            if gkey.startswith("layer."):
+                weights = _maybe_transform_layer_weights(
+                    gkey,
+                    raw_weights,
+                    topo=topo,
+                    transform=transform,
+                    diag_hessian=diag_h,
+                    verify_parity=False,
+                )
+            else:
+                weights, _ = _maybe_transform_endpoints(
+                    gkey,
+                    raw_weights,
+                    topo=topo,
+                    transform=transform,
+                    orig_embed_cache=orig_embed_cache,
+                )
             out_layer = {}
             digests: dict[str, str] = {}
             for name, tensor in weights.items():
                 if is_fp8_quantizable_tensor(name):
-                    q, scale, dequant = quantize_tensor_fp8_dynamic(tensor.cpu())
+                    q, scale, dequant = quantize_tensor_fp8_dynamic(tensor, device=dev)
                     q_dig = tensor_sha256(q)
                     s_name = f"{name[:-len('.weight')]}.weight_scale"
                     s_dig = tensor_sha256(scale)
@@ -353,6 +386,7 @@ class FP8Codec(QuantCodec):
 
         # DigestVerifiedRecipeHandle: deterministic re-emission + hard SHA-256 assertion
         topo: ModelTopology = ctx.metadata["topology"]
+        meta = _FP8_DIGEST_META_STORE.get(candidate.cached_quant_params_ref or "", {})
         digests = quantize_fp8_to_dir(
             ctx.source_dir,
             dest_dir,
@@ -360,6 +394,7 @@ class FP8Codec(QuantCodec):
             ignore_list=list(candidate.recipe.global_defaults.get("ignore", ())),
             use_model_free_ptq=False,  # Deterministic formula matching compute_fp8_digests_in_ram
             transform=candidate.recipe.transform,
+            diag_hessian=meta.get("diag_hessian"),
         )
         assert_fp8_dir_matches_digests(dest_dir, candidate.per_tensor_compressed_sha256)
         for fp in sorted(dest_dir.rglob("*")):
@@ -394,17 +429,81 @@ class FP8Codec(QuantCodec):
         if vllm_res is not None:
             return vllm_res
 
-        device_map = "cuda:0" if torch.cuda.is_available() else "cpu"
-        q_model = AutoModelForCausalLM.from_pretrained(
-            str(candidate_dir), torch_dtype="auto", device_map=device_map, local_files_only=True
+        topo: ModelTopology | None = ctx.metadata.get("topology")
+        if topo is None:
+            from quantlab_core.inspect import inspect_model_dir
+
+            topo = inspect_model_dir(candidate_dir)
+
+        from quantlab_engine.eval_daemon.daemon import (
+            _hydrate_clean_model,
+            _release_host_and_cuda_memory,
+            _release_hydrated_model,
         )
-        with torch.inference_mode():
-            ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long, device=device_map)
-            logits = q_model(ids).logits
-            ok = bool(torch.isfinite(logits).all().item())
-        del q_model
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        from quantlab_engine.eval_daemon.offload_planner import plan_eval_offload
+
+        plan = plan_eval_offload(topo, hw, force_dtype="bfloat16")
+        eff_dev = torch.device(plan.device if torch.cuda.is_available() else "cpu")
+
+        # Prefer native compressed-tensors forward ONLY when decompressed BF16 weights fit inside
+        # 70% of V_use (compressed-tensors decompresses FP8->BF16 during from_pretrained). On >=7B
+        # checkpoints on 16 GiB GPUs, go straight to bounded layer-streamed offload hydration so
+        # verify_runtime never triggers a decompression CUDA OOM.
+        ok = False
+        q_model = None
+        fallback_needed = not (
+            not torch.cuda.is_available()
+            or (
+                plan.gpu_layers == plan.total_layers
+                and topo.checkpoint_bytes <= int(0.70 * hw.v_use_bytes)
+            )
+        )
+        if not fallback_needed:
+            try:
+                dev_map = "cuda:0" if torch.cuda.is_available() else "cpu"
+                q_model = AutoModelForCausalLM.from_pretrained(
+                    str(candidate_dir),
+                    torch_dtype="auto",
+                    device_map=dev_map,
+                    local_files_only=True,
+                )
+                in_dev = next(q_model.parameters()).device
+                with torch.inference_mode():
+                    ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long, device=in_dev)
+                    logits = q_model(ids).logits
+                    ok = bool(torch.isfinite(logits).all().item())
+            except RuntimeError:
+                fallback_needed = True
+            finally:
+                if q_model is not None:
+                    m_ref = q_model
+                    del q_model
+                    q_model = None
+                    _release_hydrated_model(m_ref)
+                    del m_ref
+                _release_host_and_cuda_memory()
+
+        if fallback_needed:
+            # Exception frame has exited and VRAM is fully reclaimed before offloaded hydration
+            q_model = _hydrate_clean_model(
+                candidate_dir,
+                topo,
+                device=plan.device,
+                dtype_str=plan.eval_dtype,
+                weight_batches=self.stream_reference_weights(candidate_dir, topo),
+                layer_device_map=plan.layer_device_map,
+            )
+            try:
+                with torch.inference_mode():
+                    ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long, device=eff_dev)
+                    logits = q_model(ids).logits
+                    ok = bool(torch.isfinite(logits).all().item())
+            finally:
+                m_ref = q_model
+                del q_model
+                _release_hydrated_model(m_ref)
+                del m_ref
+                _release_host_and_cuda_memory()
         return RuntimeCheckResult(
             passed=ok,
             metric_name="fp8_tensor_count",

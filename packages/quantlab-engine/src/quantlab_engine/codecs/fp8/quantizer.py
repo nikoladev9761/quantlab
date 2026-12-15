@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from quantlab_core.ir import GateIntegrityError, ModelTopology, TransformSpec
 from safetensors import safe_open
 
@@ -28,6 +29,13 @@ FP8_IGNORE_SUBSTRINGS: tuple[str, ...] = (
 )
 
 
+def fp8_compute_device() -> Any:
+    """Return canonical compute device for deterministic FP8 quantization (GPU when available)."""
+    import torch
+
+    return torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+
+
 def is_fp8_quantizable_tensor(name: str, ignore_patterns: tuple[str, ...] = ()) -> bool:
     """Return True if tensor should be FP8_DYNAMIC quantized (explicit ignore list applied)."""
     if not name.endswith(".weight"):
@@ -43,16 +51,18 @@ def is_fp8_quantizable_tensor(name: str, ignore_patterns: tuple[str, ...] = ()) 
     return True
 
 
-def quantize_tensor_fp8_dynamic(weight: Any) -> tuple[Any, Any, Any]:
+def quantize_tensor_fp8_dynamic(weight: Any, *, device: Any | None = None) -> tuple[Any, Any, Any]:
     """Deterministically quantize one weight tensor to float8_e4m3fn + per-channel scale.
 
-    Returns: (q_weight_fp8, weight_scale_f32, dequant_bf16)
+    Runs on GPU when available (or explicit device) and returns CPU tensors:
+    (q_weight_fp8, weight_scale_f32, dequant_bf16).
     """
     import torch
 
+    dev = device if device is not None else fp8_compute_device()
     f8_dtype = torch.float8_e4m3fn
     fp8_max = float(torch.finfo(f8_dtype).max)
-    w_f32 = weight.detach().float()
+    w_f32 = weight.detach().to(device=dev, dtype=torch.float32)
     if w_f32.ndim >= 2:
         amax = w_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
     else:
@@ -60,7 +70,8 @@ def quantize_tensor_fp8_dynamic(weight: Any) -> tuple[Any, Any, Any]:
     scale = (amax / fp8_max).to(torch.float32)
     q = torch.clamp(w_f32 / scale, -fp8_max, fp8_max).to(f8_dtype)
     dequant = (q.float() * scale).to(torch.bfloat16)
-    return q, scale.squeeze(-1) if scale.ndim >= 2 and scale.shape[-1] == 1 else scale, dequant
+    s_out = scale.squeeze(-1) if scale.ndim >= 2 and scale.shape[-1] == 1 else scale
+    return q.cpu(), s_out.cpu(), dequant.cpu()
 
 
 def build_fp8_quant_config(ignore: list[str]) -> dict[str, Any]:
@@ -99,18 +110,120 @@ def _maybe_transform_layer_weights(
     topo: ModelTopology,
     transform: TransformSpec | None,
     diag_hessian: dict[str, Any] | None = None,
+    verify_parity: bool = True,
 ) -> dict[str, Any]:
-    """Apply optional recipe.transform cleanly to one layer group before quantization (F-11)."""
-    if transform is None or not gkey.startswith("layer."):
+    """Apply optional recipe.transform cleanly to one layer group with < 1e-3 logit parity gate (§3.2)."""
+    if transform is None or transform.kind == "none" or not gkey.startswith("layer."):
         return weights
-    from quantlab_engine.transforms import get_transform
+    import torch
 
-    xform = get_transform(transform.kind)
+    from quantlab_engine.transforms import (
+        get_transform_pass,
+        resolve_hadamard_block_size,
+        verify_transform_logit_parity,
+    )
+
+    xform = get_transform_pass(transform.kind)
     if not xform.is_supported(topo, "fp8"):
         return weights
     layer_idx = int(gkey.split(".", 1)[1])
-    folded, _ = xform.fold_layer(layer_idx, weights, dict(diag_hessian or {}), transform)
-    return folded
+
+    # Fold in float32 first so algebraic logit parity (< 1e-3) is checked without bf16 rounding noise
+    orig_f32 = {
+        k: (v.detach().float().cpu() if torch.is_tensor(v) and v.is_floating_point() else v)
+        for k, v in weights.items()
+    }
+    folded_f32, _ = xform.fold_layer(layer_idx, orig_f32, dict(diag_hessian or {}), transform)
+
+    if verify_parity:
+        rng = np.random.default_rng(20261124 + layer_idx)
+        dim = max(1, int(topo.arch.hidden_size))
+        sample_in = (rng.standard_normal((2, dim)) * 0.25).astype(np.float32)
+        rot_bs: int | None = None
+        if transform.kind == "hadamard_rotate" and bool(transform.params.get("rotate_residual", True)):
+            req_bs = int(transform.params.get("block_size", 64))
+            rot_bs = resolve_hadamard_block_size(dim, req_bs)
+        verify_transform_logit_parity(
+            orig_f32,
+            folded_f32,
+            sample_in,
+            layer_idx=layer_idx,
+            norm_kind=topo.arch.norm_kind,
+            max_delta=1e-3,
+            rotated_input_block_size=rot_bs,
+        )
+
+    out: dict[str, Any] = {}
+    for k, v in folded_f32.items():
+        orig = weights.get(k)
+        if torch.is_tensor(v) and torch.is_tensor(orig) and orig.is_floating_point():
+            out[k] = v.to(device=orig.device, dtype=orig.dtype)
+        else:
+            out[k] = v
+    return out
+
+
+def _maybe_transform_endpoints(
+    gkey: str,
+    weights: dict[str, Any],
+    *,
+    topo: ModelTopology,
+    transform: TransformSpec | None,
+    orig_embed_cache: dict[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    """Rotate embed/tail residual endpoints in streaming order for hadamard_rotate (§3.2)."""
+    if (
+        transform is None
+        or transform.kind != "hadamard_rotate"
+        or not bool(transform.params.get("rotate_residual", True))
+    ):
+        return weights, False
+
+    from quantlab_engine.transforms import fold_residual_endpoints, get_transform_pass
+
+    xform = get_transform_pass(transform.kind)
+    if not xform.is_supported(topo, "fp8"):
+        return weights, False
+
+    block_size = int(transform.params.get("block_size", 64))
+    out = dict(weights)
+
+    if gkey == "embed" and out:
+        emb_k = "model.embed_tokens.weight" if "model.embed_tokens.weight" in out else next(iter(out))
+        emb_w = out[emb_k]
+        if topo.arch.tie_word_embeddings:
+            orig_embed_cache["weight"] = emb_w.clone() if hasattr(emb_w, "clone") else emb_w
+        emb_rot, _, _ = fold_residual_endpoints(emb_w, emb_w[:1], None, block_size=block_size)
+        out[emb_k] = emb_rot
+        return out, False
+
+    if gkey == "tail" and out:
+        lm_w = out.get("lm_head.weight")
+        norm_w = out.get("model.norm.weight")
+        untie = lm_w is None and topo.arch.tie_word_embeddings
+        if untie:
+            orig_emb = orig_embed_cache.pop("weight", None)
+            if orig_emb is None:
+                return out, False
+            _, lm_rot, norm_rot = fold_residual_endpoints(
+                orig_emb, None, norm_w, block_size=block_size, untie_from_embed=True
+            )
+            if lm_rot is not None:
+                out["lm_head.weight"] = lm_rot
+            if norm_rot is not None:
+                out["model.norm.weight"] = norm_rot
+            return out, True
+        if lm_w is not None:
+            _, lm_rot, norm_rot = fold_residual_endpoints(
+                lm_w[:1], lm_w, norm_w, block_size=block_size, untie_from_embed=False
+            )
+            if lm_rot is not None:
+                out["lm_head.weight"] = lm_rot
+            if norm_rot is not None:
+                out["model.norm.weight"] = norm_rot
+        return out, False
+
+    return weights, False
 
 
 def quantize_fp8_to_dir(
@@ -130,7 +243,7 @@ def quantize_fp8_to_dir(
     ignore = list(ignore_list or ["lm_head", "re:.*embed_tokens.*", "re:.*norm.*"])
     copied_digests = copy_model_non_weight_files(model_dir, out_dir)
 
-    if use_model_free_ptq and transform is None:
+    if use_model_free_ptq and (transform is None or transform.kind == "none"):
         try:
             from llmcompressor import model_free_ptq  # type: ignore[import-not-found]
 
@@ -153,16 +266,25 @@ def quantize_fp8_to_dir(
             # Fall back to deterministic shard-by-shard FP8 emission below
             tensor_digests = {}
 
-    # Deterministic streaming emission with <= 4 GiB bounded shards and POSIX_FADV_DONTNEED
+    # Deterministic GPU-accelerated streaming emission with <= 4 GiB bounded shards and POSIX_FADV_DONTNEED
+    dev = fp8_compute_device()
     writer = ShardedSafetensorsWriter(out_dir, max_shard_bytes=MAX_SHARD_BYTES_4GIB)
     tensor_digests = {}
+    orig_embed_cache: dict[str, Any] = {}
+    untied_head = False
     for gkey, raw_weights in iter_safetensors_layers(model_dir, topo, cast_fp32_to_bf16=True):
-        weights = _maybe_transform_layer_weights(
-            gkey, raw_weights, topo=topo, transform=transform, diag_hessian=diag_hessian
-        )
+        if gkey.startswith("layer."):
+            weights = _maybe_transform_layer_weights(
+                gkey, raw_weights, topo=topo, transform=transform, diag_hessian=diag_hessian
+            )
+        else:
+            weights, did_untie = _maybe_transform_endpoints(
+                gkey, raw_weights, topo=topo, transform=transform, orig_embed_cache=orig_embed_cache
+            )
+            untied_head = untied_head or did_untie
         for name, tensor in weights.items():
             if is_fp8_quantizable_tensor(name):
-                q, scale, _ = quantize_tensor_fp8_dynamic(tensor.cpu())
+                q, scale, _ = quantize_tensor_fp8_dynamic(tensor, device=dev)
                 q_cpu = q.contiguous()
                 s_cpu = scale.contiguous()
                 scale_name = f"{name[:-len('.weight')]}.weight_scale"
@@ -176,12 +298,17 @@ def quantize_fp8_to_dir(
                 tensor_digests[name] = tensor_sha256(t_cpu)
         del weights, raw_weights
 
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+
     writer.finalize()
 
     cfg_path = out_dir / "config.json"
     if cfg_path.exists():
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         cfg["quantization_config"] = build_fp8_quant_config(ignore)
+        if untied_head:
+            cfg["tie_word_embeddings"] = False
         cfg_part = out_dir / ".config.json.part"
         cfg_part.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
         os_replace_with_retry(cfg_part, cfg_path)
@@ -197,19 +324,31 @@ def compute_fp8_digests_in_ram(
     transform: TransformSpec | None = None,
     diag_hessian: dict[str, Any] | None = None,
 ) -> dict[str, str]:
-    """Quantize layer-by-layer in RAM to record exact per-tensor digests without disk writes."""
+    """Quantize layer-by-layer (GPU-accelerated) to record exact per-tensor digests without disk writes."""
+    import torch
+
+    dev = fp8_compute_device()
     digests: dict[str, str] = {}
+    orig_embed_cache: dict[str, Any] = {}
     for gkey, raw_weights in iter_safetensors_layers(model_dir, topo, cast_fp32_to_bf16=True):
-        weights = _maybe_transform_layer_weights(
-            gkey, raw_weights, topo=topo, transform=transform, diag_hessian=diag_hessian
-        )
+        if gkey.startswith("layer."):
+            weights = _maybe_transform_layer_weights(
+                gkey, raw_weights, topo=topo, transform=transform, diag_hessian=diag_hessian
+            )
+        else:
+            weights, _ = _maybe_transform_endpoints(
+                gkey, raw_weights, topo=topo, transform=transform, orig_embed_cache=orig_embed_cache
+            )
         for name, tensor in weights.items():
             if is_fp8_quantizable_tensor(name):
-                q, scale, _ = quantize_tensor_fp8_dynamic(tensor.cpu())
+                q, scale, _ = quantize_tensor_fp8_dynamic(tensor, device=dev)
                 digests[name] = tensor_sha256(q)
                 digests[f"{name[:-len('.weight')]}.weight_scale"] = tensor_sha256(scale)
             else:
                 digests[name] = tensor_sha256(tensor.cpu())
+        del weights, raw_weights
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
     return digests
 
 

@@ -117,6 +117,7 @@ RUN set -eux; \
 ENV PATH="/opt/venv/bin:/opt/llama.cpp/bin:${PATH}" \
     HF_HOME="/data/hf-cache" \
     QUANTLAB_LLAMA_DIR="/opt/llama.cpp" \
+    PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True" \
     PYTHONUNBUFFERED=1
 
 USER 1000:1000

@@ -77,6 +77,7 @@ def main(argv: list[str] | None = None) -> int:
     eval_p.add_argument("--suite", default="core-v2", help="Suite name")
     eval_p.add_argument("--tasks", default="", help="Optional comma-separated explicit task override")
     eval_p.add_argument("--limit", type=int, default=None, help="Optional item cap per task")
+    eval_p.add_argument("--batch-size", type=int, default=None, help="Optional batch size override")
 
     verify_p = sub.add_parser("verify-cert", help="Offline Ed25519 verification of a sealed report.json")
     verify_p.add_argument("report", type=Path, help="Path to report.json")
@@ -213,7 +214,11 @@ def main(argv: list[str] | None = None) -> int:
 
         topo = inspect_model_dir(args.model)
         hw = detect_hardware_profile()
-        daemon = PersistentEvalDaemon(hw)
+        daemon = (
+            PersistentEvalDaemon(hw, batch_size=args.batch_size)
+            if args.batch_size is not None
+            else PersistentEvalDaemon(hw)
+        )
         runner = ExamRunner(daemon)
         topics = tuple(t.strip() for t in args.topics.split(",") if t.strip())
         spec = ExamSpec(selected_topics=topics, suite_mode=args.mode)  # type: ignore[arg-type]
@@ -263,7 +268,11 @@ def main(argv: list[str] | None = None) -> int:
 
         topo = inspect_model_dir(args.model)
         hw = detect_hardware_profile()
-        daemon = PersistentEvalDaemon(hw)
+        daemon = (
+            PersistentEvalDaemon(hw, batch_size=args.batch_size)
+            if args.batch_size is not None
+            else PersistentEvalDaemon(hw)
+        )
         codec = CODEC_REGISTRY[args.codec]
         tasks = (
             tuple(t.strip() for t in args.tasks.split(",") if t.strip())

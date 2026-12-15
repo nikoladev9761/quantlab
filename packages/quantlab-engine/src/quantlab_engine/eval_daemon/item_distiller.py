@@ -40,7 +40,7 @@ def _extract_prompt_text(sample: Mapping[str, Any]) -> str:
 
 
 def _extract_correct_bit(sample: Mapping[str, Any]) -> int:
-    for metric_key in ("acc_norm", "acc", "exact_match", "pass@1"):
+    for metric_key in ("acc_norm", "acc", "exact_match", "pass_at_1", "pass@1"):
         if metric_key in sample and sample[metric_key] is not None:
             try:
                 return 1 if float(sample[metric_key]) >= 0.5 else 0
@@ -48,10 +48,31 @@ def _extract_correct_bit(sample: Mapping[str, Any]) -> int:
                 pass
     metrics = sample.get("metrics")
     if isinstance(metrics, Mapping):
-        for metric_key in ("acc_norm", "acc", "exact_match"):
+        for metric_key in ("acc_norm", "acc", "exact_match", "pass_at_1", "pass@1"):
             if metric_key in metrics and metrics[metric_key] is not None:
                 return 1 if float(metrics[metric_key]) >= 0.5 else 0
     return 0
+
+
+_FILTER_PRIORITY: dict[str, int] = {
+    "flexible-extract": 0,
+    "strict-match": 1,
+    "create_test": 2,
+    "none": 3,
+}
+
+
+def _deduplicate_filter_samples(sample_list: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """Keep exactly one canonical filter entry per doc_id (e.g. gsm8k strict-match vs flexible-extract)."""
+    by_doc: dict[int, tuple[int, Mapping[str, Any]]] = {}
+    for idx, s in enumerate(sample_list):
+        doc_id = int(s.get("doc_id", idx))
+        filt = str(s.get("filter", "none") or "none")
+        prio = _FILTER_PRIORITY.get(filt, 99)
+        prev = by_doc.get(doc_id)
+        if prev is None or prio < prev[0]:
+            by_doc[doc_id] = (prio, s)
+    return [by_doc[did][1] for did in sorted(by_doc.keys())]
 
 
 def distill_lm_eval_samples(
@@ -81,7 +102,7 @@ def distill_lm_eval_samples(
         chance = task_chance_level(raw_task_name)
         bucket = distilled.setdefault(target_task, [])
 
-        for idx, s in enumerate(sample_list):
+        for idx, s in enumerate(_deduplicate_filter_samples(sample_list)):
             doc_id = int(s.get("doc_id", idx))
             prompt_str = _extract_prompt_text(s)
             p_hash = hashlib.sha256(f"{raw_task_name}:{doc_id}:{prompt_str}".encode()).hexdigest()[:16]

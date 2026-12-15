@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import zstandard as zstd
 
 MAGIC = b"QLKLD1\x00\x00"
 TOP_K = 128
@@ -21,6 +20,7 @@ def save_kld_tail_ref(
 ) -> Path:
     """Compress baseline lm_head logits into Top-K (token_id, fp16_logprob) + p_tail zstd archive."""
     import torch
+    import zstandard as zstd
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     all_positions = 0
@@ -59,6 +59,7 @@ def save_kld_tail_ref(
 def load_kld_tail_ref(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Decode (indices [N, K], logprobs_f32 [N, K], p_tail_f64 [N]) from zstd archive."""
     import torch
+    import zstandard as zstd
 
     dctx = zstd.ZstdDecompressor()
     raw = dctx.decompress(path.read_bytes())

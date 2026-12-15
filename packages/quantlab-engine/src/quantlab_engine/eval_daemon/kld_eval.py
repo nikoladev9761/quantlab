@@ -1,14 +1,47 @@
-"""Streaming calibration KLD evaluation helper for cheap pre-gate screening (F-16)."""
+"""Streaming calibration KLD evaluation helper with V_use-bounded CPU offload (F-16, §6.1)."""
 
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
 
-from quantlab_core.ir import ModelTopology
+from quantlab_core.ir import HardwareProfile, ModelTopology
 from quantlab_core.ports import QuantCodec, RawCandidateHandle, SharedModelAssets
 
+from quantlab_engine.eval_daemon.daemon import (
+    _hydrate_clean_model,
+    _release_host_and_cuda_memory,
+    _release_hydrated_model,
+)
+from quantlab_engine.eval_daemon.offload_planner import plan_eval_offload
 from quantlab_engine.profiler.kld_tail_ref import compute_dpi_kld
+
+
+def _default_kld_hardware() -> HardwareProfile:
+    """Build a conservative live HardwareProfile when caller omits explicit hw."""
+    import torch
+
+    if torch.cuda.is_available():
+        free_b, total_b = torch.cuda.mem_get_info()
+        cap = torch.cuda.get_device_capability(0)
+        name = torch.cuda.get_device_name(0)
+    else:
+        free_b, total_b = 0, 0
+        cap = (0, 0)
+        name = "cpu"
+    return HardwareProfile(
+        gpu_name=name,
+        gpu_uuid="kld-live",
+        compute_capability=cap,
+        vram_total_bytes=int(total_b),
+        vram_free_bytes=int(free_b),
+        ram_total_bytes=32 * (1024**3),
+        ram_available_bytes=24 * (1024**3),
+        shm_bytes=8 * (1024**3),
+        scratch_free_bytes=50 * (1024**3),
+        export_free_bytes=50 * (1024**3),
+        logical_cores=4,
+    )
 
 
 def evaluate_candidate_kld(
@@ -16,51 +49,44 @@ def evaluate_candidate_kld(
     candidate: RawCandidateHandle,
     topo: ModelTopology,
     assets: SharedModelAssets,
+    *,
+    hw: HardwareProfile | None = None,
+    batch_size: int = 2,
 ) -> float:
-    """Evaluate calibration DPI Top-128 + p_tail KLD using codec.stream_reference_weights()."""
+    """Evaluate calibration DPI Top-128 + p_tail KLD using V_use-offloaded layer streaming."""
     import torch
-    from transformers import AutoConfig, AutoModelForCausalLM
 
     if assets.kld_tail_ref_path is None or not Path(assets.kld_tail_ref_path).is_file():
         raise FileNotFoundError("Missing kld_tail_ref_path on SharedModelAssets")
     if not assets.kld_token_ids:
         raise ValueError("SharedModelAssets.kld_token_ids is empty")
 
-    dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    cfg = AutoConfig.from_pretrained(topo.source_path, local_files_only=True)
-    with torch.device("meta"):
-        model = AutoModelForCausalLM.from_config(cfg, attn_implementation="eager")
+    eff_hw = hw if hw is not None else _default_kld_hardware()
+    plan = plan_eval_offload(topo, eff_hw, force_dtype="bfloat16")
+    dev = torch.device(plan.device if torch.cuda.is_available() else "cpu")
 
-    for batch in codec.stream_reference_weights(candidate, topo):
-        casted: dict[str, Any] = {}
-        for k, v in batch.tensors.items():
-            if torch.is_tensor(v) and v.is_floating_point():
-                casted[k] = v.to(device=dev, dtype=torch.bfloat16)
-            elif torch.is_tensor(v):
-                casted[k] = v.to(device=dev)
-            else:
-                casted[k] = v
-        model.load_state_dict(casted, strict=False, assign=True)
-
-    for attr in ("model", "language_model"):
-        sub = getattr(model, attr, None)
-        if sub is not None:
-            inner = getattr(sub, "model", sub)
-            if hasattr(inner, "rotary_emb"):
-                inner.rotary_emb = type(inner.rotary_emb)(config=cfg).to(dev)
-    if topo.arch.tie_word_embeddings:
-        model.tie_weights()
-    model.eval()
+    model = _hydrate_clean_model(
+        Path(topo.source_path),
+        topo,
+        device=plan.device,
+        dtype_str=plan.eval_dtype,
+        weight_batches=codec.stream_reference_weights(candidate, topo),
+        layer_device_map=plan.layer_device_map,
+    )
 
     logits_batches: list[Any] = []
-    with torch.inference_mode():
-        kld_ids = torch.tensor(assets.kld_token_ids, dtype=torch.long, device=dev)
-        for i in range(0, int(kld_ids.shape[0]), 4):
-            chunk = kld_ids[i : i + 4]
-            logits = model(chunk).logits
-            logits_batches.append(logits.cpu())
-
-    del model
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    try:
+        bs = max(1, int(batch_size))
+        with torch.inference_mode():
+            kld_ids = torch.tensor(assets.kld_token_ids, dtype=torch.long, device=dev)
+            for i in range(0, int(kld_ids.shape[0]), bs):
+                chunk = kld_ids[i : i + bs]
+                logits = model(chunk).logits
+                logits_batches.append(logits.cpu())
+    finally:
+        m_ref = model
+        del model
+        _release_hydrated_model(m_ref)
+        del m_ref
+        _release_host_and_cuda_memory()
     return compute_dpi_kld(Path(assets.kld_tail_ref_path), logits_batches)

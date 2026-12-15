@@ -228,7 +228,7 @@ class NVFP4Codec(QuantCodec):
             try:
                 from quantlab_engine.eval_daemon.kld_eval import evaluate_candidate_kld
 
-                kld_val = evaluate_candidate_kld(self, candidate, topo, assets)
+                kld_val = evaluate_candidate_kld(self, candidate, topo, assets, hw=ctx.hardware)
                 measurements.append(
                     ScreenMeasurement(
                         kind="kld",
@@ -374,7 +374,6 @@ class NVFP4Codec(QuantCodec):
     ) -> RuntimeCheckResult:
         import torch
         from safetensors import safe_open
-        from transformers import AutoConfig, AutoModelForCausalLM
 
         _ = ctx
         if hw.compute_capability < (12, 0):
@@ -422,36 +421,40 @@ class NVFP4Codec(QuantCodec):
         if vllm_res is not None:
             return vllm_res
 
-        cfg = AutoConfig.from_pretrained(str(candidate_dir), local_files_only=True)
-        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-        with torch.device("meta"):
-            model = AutoModelForCausalLM.from_config(cfg, attn_implementation="eager")
-
         topo: ModelTopology | None = ctx.metadata.get("topology")
         if topo is None:
             from quantlab_core.inspect import inspect_model_dir
 
             topo = inspect_model_dir(candidate_dir)
 
-        for batch in self.stream_reference_weights(candidate_dir, topo):
-            hydrated = {
-                k: (v.to(device=device, dtype=torch.bfloat16) if v.is_floating_point() else v.to(device=device))
-                for k, v in batch.tensors.items()
-            }
-            model.load_state_dict(hydrated, strict=False, assign=True)
-        core_model = getattr(model, "model", model)
-        if hasattr(core_model, "rotary_emb"):
-            core_model.rotary_emb = type(core_model.rotary_emb)(config=cfg).to(device)
-        if getattr(cfg, "tie_word_embeddings", False):
-            model.tie_weights()
-        model.eval()
-        with torch.inference_mode():
-            ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long, device=device)
-            logits = model(ids).logits
-            ok = bool(torch.isfinite(logits).all().item())
-        del model
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        from quantlab_engine.eval_daemon.daemon import (
+            _hydrate_clean_model,
+            _release_host_and_cuda_memory,
+            _release_hydrated_model,
+        )
+        from quantlab_engine.eval_daemon.offload_planner import plan_eval_offload
+
+        plan = plan_eval_offload(topo, hw, force_dtype="bfloat16")
+        device = torch.device(plan.device if torch.cuda.is_available() else "cpu")
+        model = _hydrate_clean_model(
+            candidate_dir,
+            topo,
+            device=plan.device,
+            dtype_str=plan.eval_dtype,
+            weight_batches=self.stream_reference_weights(candidate_dir, topo),
+            layer_device_map=plan.layer_device_map,
+        )
+        try:
+            with torch.inference_mode():
+                ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long, device=device)
+                logits = model(ids).logits
+                ok = bool(torch.isfinite(logits).all().item())
+        finally:
+            m_ref = model
+            del model
+            _release_hydrated_model(m_ref)
+            del m_ref
+            _release_host_and_cuda_memory()
 
         return RuntimeCheckResult(
             passed=ok,

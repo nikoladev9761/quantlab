@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import shutil
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from quantlab_core.ir import (
     StageCostEstimate,
     SupportVerdict,
     TensorQuantOption,
+    TransformSpec,
 )
 from quantlab_core.ports import (
     DigestVerifiedRecipeHandle,
@@ -46,7 +48,6 @@ from quantlab_engine.codecs.gguf.dequant_stream import (
     audit_and_cast_bf16,
     ensure_gguf_py,
     hf_to_gguf_tensor_name,
-    inspect_gguf_tensor_digests,
     permute_llama_qk,
     stream_gguf_dequant_layers,
     unpermute_llama_qk,
@@ -82,10 +83,18 @@ _OPTION_TO_GGML_TYPE: dict[str, str] = {
     "Q4_1": "Q4_1",
     "Q5_0": "Q5_0",
     "Q5_1": "Q5_1",
+    "Q2_K": "Q2_K",
+    "Q3_K_S": "Q3_K",
+    "Q3_K_M": "Q3_K",
     "F16": "F16",
     "BF16": "BF16",
     "F32": "F32",
 }
+
+_QUANTIZABLE_GGML_TYPES: frozenset[str] = frozenset(
+    {"Q2_K", "Q3_K", "Q4_0", "Q4_K", "Q5_K", "Q6_K", "Q8_0"}
+)
+_K_QUANT_TYPES: frozenset[str] = frozenset({"Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K"})
 
 
 def _resolve_gguf_tensor_type_specs(
@@ -107,8 +116,160 @@ def _resolve_gguf_tensor_type_specs(
             hf_to_gguf_tensor_name(tname, tie_word_embeddings=topo.arch.tie_word_embeddings)
             or tname
         )
-        specs.append(f"{gguf_name}={ggml_type}")
+        specs.append(f"^{re.escape(gguf_name)}$={ggml_type}")
     return specs
+
+
+def _resolve_gguf_qtype_for_tensor(
+    hf_name: str,
+    gguf_name: str,
+    shape: tuple[int, ...],
+    *,
+    ftype: str,
+    recipe: RecipeIR,
+    n_layers: int,
+) -> str:
+    """Resolve canonical GGML tensor type for DigestVerifiedRecipeHandle without temp files."""
+    if len(shape) < 2:
+        return "F32"
+
+    ne0 = int(shape[-1])
+    assigned_opt = recipe.tensor_assignments.get(hf_name)
+    if assigned_opt is not None:
+        qt = _OPTION_TO_GGML_TYPE.get(assigned_opt.option_id.upper(), "BF16")
+    else:
+        up = ftype.upper()
+        base_qt = _OPTION_TO_GGML_TYPE.get(up, "Q4_K")
+        if gguf_name == "token_embd.weight":
+            qt = base_qt
+        elif gguf_name == "output.weight":
+            qt = "Q6_K" if up in ("Q4_K_M", "Q5_K_M", "Q6_K") else base_qt
+        elif up in ("Q4_K_M", "Q5_K_M") and gguf_name.endswith(("attn_v.weight", "ffn_down.weight")):
+            m = re.match(r"^blk\.(\d+)\.", gguf_name)
+            lid = int(m.group(1)) if m else 0
+            edge = max(1, n_layers // 8)
+            bump = (lid < edge) or (lid >= n_layers - edge) or ((lid - edge) % 3 == 2)
+            qt = "Q6_K" if bump else base_qt
+        else:
+            qt = base_qt
+
+    if qt in _K_QUANT_TYPES and ne0 % 256 != 0:
+        return "Q8_0" if ne0 % 32 == 0 else "F16"
+    if qt in ("Q8_0", "Q4_0") and ne0 % 32 != 0:
+        return "F16"
+    return qt
+
+
+def _fold_gguf_layer_with_parity(
+    layer_idx: int,
+    raw_weights: dict[str, Any],
+    diag_hessian: dict[str, Any],
+    *,
+    topo: ModelTopology,
+    xform: Any,
+    spec: TransformSpec,
+    verify_parity: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Fold one decoder layer in float32, assert < 1e-3 logit parity (§3.2), and restore dtypes."""
+    import torch
+
+    from quantlab_engine.transforms import (
+        resolve_hadamard_block_size,
+        verify_transform_logit_parity,
+    )
+
+    orig_f32 = {
+        k: (v.detach().float().cpu() if torch.is_tensor(v) and v.is_floating_point() else v)
+        for k, v in raw_weights.items()
+    }
+    folded_f32, updated_hess = xform.fold_layer(layer_idx, orig_f32, dict(diag_hessian), spec)
+
+    if verify_parity:
+        rng = np.random.default_rng(20261124 + layer_idx)
+        dim = max(1, int(topo.arch.hidden_size))
+        sample_in = (rng.standard_normal((2, dim)) * 0.25).astype(np.float32)
+        rot_bs: int | None = None
+        if spec.kind == "hadamard_rotate" and bool(spec.params.get("rotate_residual", True)):
+            rot_bs = resolve_hadamard_block_size(dim, int(spec.params.get("block_size", 64)))
+        verify_transform_logit_parity(
+            orig_f32,
+            folded_f32,
+            sample_in,
+            layer_idx=layer_idx,
+            norm_kind=topo.arch.norm_kind,
+            max_delta=1e-3,
+            rotated_input_block_size=rot_bs,
+        )
+
+    restored: dict[str, Any] = {}
+    for k, v in folded_f32.items():
+        orig = raw_weights.get(k)
+        if torch.is_tensor(v) and torch.is_tensor(orig) and orig.is_floating_point():
+            restored[k] = v.to(device=orig.device, dtype=orig.dtype)
+        else:
+            restored[k] = v
+    return restored, updated_hess
+
+
+def _fold_gguf_endpoints_streaming(
+    gkey: str,
+    weights: dict[str, Any],
+    *,
+    topo: ModelTopology,
+    spec: TransformSpec | None,
+    xform_supported: bool,
+    orig_embed_cache: dict[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    """Apply fold_residual_endpoints() in 1-pass streaming order for hadamard_rotate (§3.2)."""
+    if (
+        not xform_supported
+        or spec is None
+        or spec.kind != "hadamard_rotate"
+        or not bool(spec.params.get("rotate_residual", True))
+    ):
+        return weights, False
+
+    from quantlab_engine.transforms import fold_residual_endpoints
+
+    block_size = int(spec.params.get("block_size", 64))
+    out = dict(weights)
+
+    if gkey == "embed" and out:
+        emb_k = "model.embed_tokens.weight" if "model.embed_tokens.weight" in out else next(iter(out))
+        emb_w = out[emb_k]
+        if topo.arch.tie_word_embeddings:
+            orig_embed_cache["weight"] = emb_w.clone() if hasattr(emb_w, "clone") else emb_w
+        emb_rot, _, _ = fold_residual_endpoints(emb_w, emb_w[:1], None, block_size=block_size)
+        out[emb_k] = emb_rot
+        return out, False
+
+    if gkey == "tail" and out:
+        lm_w = out.get("lm_head.weight")
+        norm_w = out.get("model.norm.weight")
+        untie = lm_w is None and topo.arch.tie_word_embeddings
+        if untie:
+            orig_emb = orig_embed_cache.pop("weight", None)
+            if orig_emb is None:
+                return out, False
+            _, lm_rot, norm_rot = fold_residual_endpoints(
+                orig_emb, None, norm_w, block_size=block_size, untie_from_embed=True
+            )
+            if lm_rot is not None:
+                out["lm_head.weight"] = lm_rot
+            if norm_rot is not None:
+                out["model.norm.weight"] = norm_rot
+            return out, True
+        if lm_w is not None:
+            _, lm_rot, norm_rot = fold_residual_endpoints(
+                lm_w[:1], lm_w, norm_w, block_size=block_size, untie_from_embed=False
+            )
+            if lm_rot is not None:
+                out["lm_head.weight"] = lm_rot
+            if norm_rot is not None:
+                out["model.norm.weight"] = norm_rot
+        return out, False
+
+    return weights, False
 
 
 def _apply_transform_to_temp_model_dir(
@@ -117,7 +278,9 @@ def _apply_transform_to_temp_model_dir(
     recipe: RecipeIR,
     assets: SharedModelAssets,
     tmp_dir: Path,
-) -> Path:
+    *,
+    verify_parity: bool = True,
+) -> tuple[Path, dict[str, Any]]:
     """Materialize a temporary transformed HF dir only when recipe.transform is set (F-11)."""
     import json
 
@@ -127,14 +290,15 @@ def _apply_transform_to_temp_model_dir(
         copy_model_non_weight_files,
         os_replace_with_retry,
     )
-    from quantlab_engine.transforms import get_transform
-    from quantlab_engine.transforms.hadamard_fold import fold_residual_endpoints
+    from quantlab_engine.transforms import fold_residual_endpoints, get_transform_pass
 
     assert recipe.transform is not None
     spec = recipe.transform
-    xform = get_transform(spec.kind)
+    if spec.kind == "none":
+        return source_dir, dict(assets.diag_hessian)
+    xform = get_transform_pass(spec.kind)
     if not xform.is_supported(topo, "gguf"):
-        return source_dir
+        return source_dir, dict(assets.diag_hessian)
 
     tmp_dir.mkdir(parents=True, exist_ok=True)
     copy_model_non_weight_files(source_dir, tmp_dir)
@@ -144,11 +308,21 @@ def _apply_transform_to_temp_model_dir(
     embed_cache: dict[str, Any] = {}
     tail_cache: dict[str, Any] = {}
     untied_head = False
+    rescaled_hess: dict[str, Any] = dict(assets.diag_hessian)
 
     for gkey, weights in iter_safetensors_layers(source_dir, topo, cast_fp32_to_bf16=True):
         if gkey.startswith("layer."):
             layer_idx = int(gkey.split(".", 1)[1])
-            folded, _ = xform.fold_layer(layer_idx, weights, dict(assets.diag_hessian), spec)
+            folded, layer_hess = _fold_gguf_layer_with_parity(
+                layer_idx,
+                weights,
+                rescaled_hess,
+                topo=topo,
+                xform=xform,
+                spec=spec,
+                verify_parity=verify_parity,
+            )
+            rescaled_hess.update(layer_hess)
             for k, v in folded.items():
                 writer.add_tensor(k, v)
         elif rotate_residual and gkey == "embed":
@@ -194,7 +368,114 @@ def _apply_transform_to_temp_model_dir(
             part = tmp_dir / ".config.json.part"
             part.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
             os_replace_with_retry(part, cfg_p)
-    return tmp_dir
+    return tmp_dir, rescaled_hess
+
+
+def _compute_gguf_digests_in_ram(
+    source_dir: Path,
+    topo: ModelTopology,
+    recipe: RecipeIR,
+    diag_hessian: Mapping[str, Any],
+    *,
+    ftype: str,
+) -> tuple[dict[str, str], dict[str, str], int, dict[str, Any]]:
+    """Quantize 1 layer at a time via libggml in RAM (0 B in /dev/shm, 0 B on disk)."""
+    import torch
+
+    bridge = load_libggml()
+    needs_permute = topo.arch.arch_family in ("llama", "mistral", "mixtral")
+    spec = recipe.transform
+    xform = None
+    if spec is not None and spec.kind != "none":
+        from quantlab_engine.transforms import get_transform_pass
+
+        cand_xform = get_transform_pass(spec.kind)
+        if cand_xform.is_supported(topo, "gguf"):
+            xform = cand_xform
+
+    digests: dict[str, str] = {}
+    qtypes: dict[str, str] = {}
+    est_bytes = 0
+    rescaled_hess: dict[str, Any] = dict(diag_hessian)
+    orig_embed_cache: dict[str, Any] = {}
+    untied_head = False
+
+    for gkey, raw_weights in iter_safetensors_layers(source_dir, topo, cast_fp32_to_bf16=False):
+        if xform is not None and spec is not None and gkey.startswith("layer."):
+            lid = int(gkey.split(".", 1)[1])
+            weights, layer_hess = _fold_gguf_layer_with_parity(
+                lid,
+                raw_weights,
+                rescaled_hess,
+                topo=topo,
+                xform=xform,
+                spec=spec,
+                verify_parity=True,
+            )
+            rescaled_hess.update(layer_hess)
+        else:
+            weights, did_untie = _fold_gguf_endpoints_streaming(
+                gkey,
+                raw_weights,
+                topo=topo,
+                spec=spec,
+                xform_supported=(xform is not None),
+                orig_embed_cache=orig_embed_cache,
+            )
+            untied_head = untied_head or did_untie
+
+        for hf_name, tensor in weights.items():
+            eff_tied = topo.arch.tie_word_embeddings and not untied_head
+            gguf_name = hf_to_gguf_tensor_name(hf_name, tie_word_embeddings=eff_tied)
+            if gguf_name is None:
+                continue
+
+            arr_f32 = tensor.detach().float().cpu().numpy()
+            if needs_permute:
+                if hf_name.endswith(("q_proj.weight", "q_proj.bias")):
+                    arr_f32 = permute_llama_qk(arr_f32, topo.arch.num_attention_heads, topo.arch.head_dim)
+                elif hf_name.endswith(("k_proj.weight", "k_proj.bias")):
+                    arr_f32 = permute_llama_qk(arr_f32, topo.arch.num_key_value_heads, topo.arch.head_dim)
+
+            qtype_name = _resolve_gguf_qtype_for_tensor(
+                hf_name,
+                gguf_name,
+                tuple(int(x) for x in arr_f32.shape),
+                ftype=ftype,
+                recipe=recipe,
+                n_layers=topo.arch.num_hidden_layers,
+            )
+            rev_shape = tuple(int(x) for x in reversed(arr_f32.shape))
+
+            if qtype_name in _QUANTIZABLE_GGML_TYPES and arr_f32.ndim == 2 and arr_f32.shape[-1] % 32 == 0:
+                imat_arr: np.ndarray | None = None
+                raw_imat = rescaled_hess.get(hf_name)
+                if raw_imat is None:
+                    raw_imat = rescaled_hess.get(gguf_name)
+                if raw_imat is not None:
+                    imat_vec = np.asarray(raw_imat, dtype=np.float32).reshape(-1)
+                    if imat_vec.size == arr_f32.shape[-1]:
+                        imat_vec = np.nan_to_num(imat_vec, nan=1.0, posinf=1e6, neginf=1e-8)
+                        imat_arr = np.clip(imat_vec, 1e-8, None).astype(np.float32, copy=False)
+                raw_bytes = bridge.quantize_row_f32(qtype_name, arr_f32, imatrix=imat_arr)
+            elif qtype_name == "F16":
+                raw_bytes = np.ascontiguousarray(arr_f32, dtype=np.float16).tobytes()
+            elif qtype_name == "BF16":
+                t_bf16 = torch.from_numpy(np.ascontiguousarray(arr_f32, dtype=np.float32)).to(torch.bfloat16)
+                raw_bytes = t_bf16.view(torch.uint16).numpy().tobytes()
+            else:
+                qtype_name = "F32"
+                raw_bytes = np.ascontiguousarray(arr_f32, dtype=np.float32).tobytes()
+
+            h = hashlib.sha256()
+            h.update(f"{qtype_name}:{rev_shape}:".encode())
+            h.update(raw_bytes)
+            digests[gguf_name] = h.hexdigest()
+            qtypes[gguf_name] = qtype_name
+            est_bytes += len(raw_bytes)
+        del weights, raw_weights
+
+    return digests, qtypes, est_bytes, rescaled_hess
 
 
 class GGUFCodec(QuantCodec):
@@ -325,23 +606,51 @@ class GGUFCodec(QuantCodec):
             else choose_handle_mode(s_cand, eval_ram, ctx.hardware, persistence)
         )
 
-        # Build temporary imatrix.dat + optional transformed staging dir cleanly
-        imatrix_dir = shm_root_dir() / f".imat_{ctx.job_id}_{ctx.candidate_id}"
-        imatrix_path: Path | None = None
-        if assets.diag_hessian:
-            imatrix_dir.mkdir(parents=True, exist_ok=True)
-            imatrix_path = write_gguf_imatrix(
+        # DigestVerifiedRecipeHandle: stream 1 layer at a time via libggml in RAM (0 B in /dev/shm, 0 B SSD)
+        if mode == "digest_verified_recipe":
+            digests, qtypes, est_bytes, rescaled_hess = _compute_gguf_digests_in_ram(
+                ctx.source_dir,
+                topo,
+                recipe,
                 assets.diag_hessian,
-                imatrix_dir / "imatrix.dat",
-                tie_word_embeddings=topo.arch.tie_word_embeddings,
+                ftype=ftype,
+            )
+            ref_id = f"gguf:{ctx.job_id}:{ctx.candidate_id}"
+            _GGUF_DIGEST_META_STORE[ref_id] = {
+                "ftype": ftype,
+                "qtypes": qtypes,
+                "test_mode": ctx.test_mode,
+                "diag_hessian": assets.diag_hessian,
+                "rescaled_hessian": rescaled_hess,
+                "tensor_types": tensor_types,
+            }
+            return DigestVerifiedRecipeHandle(
+                codec_id=self.codec_id,
+                variant_id=recipe.variant_id,
+                recipe=recipe,
+                per_tensor_compressed_sha256=digests,
+                cached_quant_params_ref=ref_id,
+                estimated_bytes=est_bytes,
             )
 
+        # ShmBufferHandle / Path: apply optional transform FIRST so imatrix uses rescaled diag_hessian (§3.2)
+        imatrix_dir = shm_root_dir() / f".imat_{ctx.job_id}_{ctx.candidate_id}"
         xform_tmp_dir = shm_root_dir() / f".xform_{ctx.job_id}_{ctx.candidate_id}"
         eff_source_dir = ctx.source_dir
+        eff_hess: Mapping[str, Any] = assets.diag_hessian
+        imatrix_path: Path | None = None
         try:
-            if recipe.transform is not None:
-                eff_source_dir = _apply_transform_to_temp_model_dir(
-                    ctx.source_dir, topo, recipe, assets, xform_tmp_dir
+            if recipe.transform is not None and recipe.transform.kind != "none":
+                eff_source_dir, eff_hess = _apply_transform_to_temp_model_dir(
+                    ctx.source_dir, topo, recipe, assets, xform_tmp_dir, verify_parity=True
+                )
+
+            if eff_hess:
+                imatrix_dir.mkdir(parents=True, exist_ok=True)
+                imatrix_path = write_gguf_imatrix(
+                    eff_hess,
+                    imatrix_dir / "imatrix.dat",
+                    tie_word_embeddings=topo.arch.tie_word_embeddings,
                 )
 
             if mode == "shm_buffer":
@@ -368,57 +677,18 @@ class GGUFCodec(QuantCodec):
                     recipe=recipe,
                 )
 
-            if mode == "path":
-                out_dir = ctx.work_dir / f"{ctx.candidate_id}_gguf"
-                out_dir.mkdir(parents=True, exist_ok=True)
-                out_gguf = out_dir / "model.gguf"
-                stream_quantize_gguf(
-                    eff_source_dir,
-                    out_gguf,
-                    ftype=ftype,
-                    imatrix=imatrix_path,
-                    tensor_types=tensor_types or None,
-                    test_mode=ctx.test_mode,
-                )
-                return out_dir
-
-            # DigestVerifiedRecipeHandle: stream cleanly through temp /dev/shm, extract tensor SHA-256 + qtypes,
-            # immediately unlink temp file so RAM remains free for HFLM evaluation (0 B SSD write).
-            tmp_dir = shm_root_dir() / f".tmp_{ctx.job_id}_{ctx.candidate_id}_gguf"
-            if tmp_dir.exists():
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-            tmp_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                tmp_gguf = tmp_dir / "model.gguf"
-                stream_quantize_gguf(
-                    eff_source_dir,
-                    tmp_gguf,
-                    ftype=ftype,
-                    imatrix=imatrix_path,
-                    tensor_types=tensor_types or None,
-                    test_mode=ctx.test_mode,
-                )
-                digests, qtypes = inspect_gguf_tensor_digests(tmp_gguf)
-                est_bytes = tmp_gguf.stat().st_size
-            finally:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-
-            ref_id = f"gguf:{ctx.job_id}:{ctx.candidate_id}"
-            _GGUF_DIGEST_META_STORE[ref_id] = {
-                "ftype": ftype,
-                "qtypes": qtypes,
-                "test_mode": ctx.test_mode,
-                "diag_hessian": assets.diag_hessian,
-                "tensor_types": tensor_types,
-            }
-            return DigestVerifiedRecipeHandle(
-                codec_id=self.codec_id,
-                variant_id=recipe.variant_id,
-                recipe=recipe,
-                per_tensor_compressed_sha256=digests,
-                cached_quant_params_ref=ref_id,
-                estimated_bytes=est_bytes,
+            out_dir = ctx.work_dir / f"{ctx.candidate_id}_gguf"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_gguf = out_dir / "model.gguf"
+            stream_quantize_gguf(
+                eff_source_dir,
+                out_gguf,
+                ftype=ftype,
+                imatrix=imatrix_path,
+                tensor_types=tensor_types or None,
+                test_mode=ctx.test_mode,
             )
+            return out_dir
         finally:
             shutil.rmtree(xform_tmp_dir, ignore_errors=True)
             shutil.rmtree(imatrix_dir, ignore_errors=True)
@@ -454,7 +724,7 @@ class GGUFCodec(QuantCodec):
             try:
                 from quantlab_engine.eval_daemon.kld_eval import evaluate_candidate_kld
 
-                kld_val = evaluate_candidate_kld(self, candidate, topo, assets)
+                kld_val = evaluate_candidate_kld(self, candidate, topo, assets, hw=ctx.hardware)
                 measurements.append(
                     ScreenMeasurement(
                         kind="kld",
@@ -491,12 +761,13 @@ class GGUFCodec(QuantCodec):
             yield from stream_gguf_dequant_layers(gguf_path, topo)
             return
 
-        # DigestVerifiedRecipeHandle: apply transform + per-tensor qtype overrides & quantize->dequantize via libggml
+        # DigestVerifiedRecipeHandle: apply transform + fold_residual_endpoints + quantize->dequantize via libggml
         gguf = ensure_gguf_py()
         bridge = load_libggml()
         meta = _GGUF_DIGEST_META_STORE.get(candidate.cached_quant_params_ref or "", {})
         qtypes: dict[str, str] = meta.get("qtypes", {})
-        diag_hessian: dict[str, Any] = dict(meta.get("diag_hessian") or {})
+        raw_diag_hessian: dict[str, Any] = dict(meta.get("diag_hessian") or {})
+        eff_diag_hessian: dict[str, Any] = dict(meta.get("rescaled_hessian") or raw_diag_hessian)
         needs_permute = topo.arch.arch_family in ("llama", "mistral", "mixtral")
         qenum_map = {
             "Q2_K": gguf.GGMLQuantizationType.Q2_K,
@@ -511,24 +782,45 @@ class GGUFCodec(QuantCodec):
 
         xform = None
         spec = candidate.recipe.transform
-        if spec is not None:
-            from quantlab_engine.transforms import get_transform
+        if spec is not None and spec.kind != "none":
+            from quantlab_engine.transforms import get_transform_pass
 
-            cand_xform = get_transform(spec.kind)
+            cand_xform = get_transform_pass(spec.kind)
             if cand_xform.is_supported(topo, "gguf"):
                 xform = cand_xform
 
         model_dir = Path(topo.source_path)
+        orig_embed_cache: dict[str, Any] = {}
+        untied_head = False
         for gkey, raw_weights in iter_safetensors_layers(model_dir, topo, cast_fp32_to_bf16=False):
-            weights = raw_weights
             if xform is not None and spec is not None and gkey.startswith("layer."):
                 lid = int(gkey.split(".", 1)[1])
-                weights, _ = xform.fold_layer(lid, raw_weights, dict(meta.get("diag_hessian", {})), spec)
+                weights, layer_hess = _fold_gguf_layer_with_parity(
+                    lid,
+                    raw_weights,
+                    raw_diag_hessian,
+                    topo=topo,
+                    xform=xform,
+                    spec=spec,
+                    verify_parity=False,
+                )
+                eff_diag_hessian.update(layer_hess)
+            else:
+                weights, did_untie = _fold_gguf_endpoints_streaming(
+                    gkey,
+                    raw_weights,
+                    topo=topo,
+                    spec=spec,
+                    xform_supported=(xform is not None),
+                    orig_embed_cache=orig_embed_cache,
+                )
+                untied_head = untied_head or did_untie
 
             out_layer: dict[str, Any] = {}
             digests: dict[str, str] = {}
             for hf_name, tensor in weights.items():
-                gguf_name = hf_to_gguf_tensor_name(hf_name, topo.arch.tie_word_embeddings)
+                eff_tied = topo.arch.tie_word_embeddings and not untied_head
+                gguf_name = hf_to_gguf_tensor_name(hf_name, eff_tied)
                 if gguf_name is None:
                     out_layer[hf_name] = tensor.to(torch.bfloat16) if tensor.is_floating_point() else tensor
                     continue
@@ -540,7 +832,7 @@ class GGUFCodec(QuantCodec):
                     elif hf_name.endswith(("k_proj.weight", "k_proj.bias")):
                         arr_f32 = permute_llama_qk(arr_f32, topo.arch.num_key_value_heads, topo.arch.head_dim)
 
-                # Prefer per-tensor RecipeIR assignment if specified, else inspected GGUF header qtype
+                # Prefer per-tensor RecipeIR assignment if specified, else resolved qtype
                 assigned_opt = candidate.recipe.tensor_assignments.get(hf_name)
                 if assigned_opt is not None:
                     qtype_name = _OPTION_TO_GGML_TYPE.get(assigned_opt.option_id.upper(), "BF16")
@@ -549,9 +841,9 @@ class GGUFCodec(QuantCodec):
 
                 if qtype_name in qenum_map and arr_f32.ndim == 2 and arr_f32.shape[-1] % 32 == 0:
                     imat_arr: np.ndarray | None = None
-                    raw_imat = diag_hessian.get(hf_name)
+                    raw_imat = eff_diag_hessian.get(hf_name)
                     if raw_imat is None:
-                        raw_imat = diag_hessian.get(gguf_name)
+                        raw_imat = eff_diag_hessian.get(gguf_name)
                     if raw_imat is not None:
                         imat_vec = np.asarray(raw_imat, dtype=np.float32).reshape(-1)
                         if imat_vec.size == arr_f32.shape[-1]:
@@ -620,29 +912,48 @@ class GGUFCodec(QuantCodec):
         topo: ModelTopology = ctx.metadata["topology"]
         ftype = _resolve_option_id(candidate.recipe)
         meta = _GGUF_DIGEST_META_STORE.get(candidate.cached_quant_params_ref or "", {})
-        tensor_types = meta.get("tensor_types") or _resolve_gguf_tensor_type_specs(
-            candidate.recipe, topo, test_mode=ctx.test_mode
-        )
+        qtypes: dict[str, str] = meta.get("qtypes") or {}
+        if qtypes:
+            tensor_types = [
+                f"^{re.escape(gname)}$={qt}"
+                for gname, qt in sorted(qtypes.items())
+                if gname not in ("token_embd.weight", "output.weight") and qt in _QUANTIZABLE_GGML_TYPES
+            ]
+            tok_emb_type = qtypes.get("token_embd.weight")
+            if tok_emb_type not in _QUANTIZABLE_GGML_TYPES:
+                tok_emb_type = None
+            out_t_type = qtypes.get("output.weight")
+            if out_t_type not in _QUANTIZABLE_GGML_TYPES:
+                out_t_type = None
+        else:
+            tensor_types = meta.get("tensor_types") or _resolve_gguf_tensor_type_specs(
+                candidate.recipe, topo, test_mode=ctx.test_mode
+            )
+            tok_emb_type = None
+            out_t_type = None
+
         imatrix_dir = shm_root_dir() / f".imat_p_{ctx.job_id}_{ctx.candidate_id}"
-        xform_tmp_dir = shm_root_dir() / f".xform_p_{ctx.job_id}_{ctx.candidate_id}"
+        xform_tmp_dir = ctx.work_dir / f".xform_p_{ctx.candidate_id}"
         imatrix_path: Path | None = None
         eff_source = ctx.source_dir
         try:
             diag_h = meta.get("diag_hessian") or {}
-            if diag_h:
-                imatrix_dir.mkdir(parents=True, exist_ok=True)
-                imatrix_path = write_gguf_imatrix(
-                    diag_h,
-                    imatrix_dir / "imatrix.dat",
-                    tie_word_embeddings=topo.arch.tie_word_embeddings,
-                )
-            if candidate.recipe.transform is not None:
-                eff_source = _apply_transform_to_temp_model_dir(
+            eff_hess: Mapping[str, Any] = meta.get("rescaled_hessian") or diag_h
+            if candidate.recipe.transform is not None and candidate.recipe.transform.kind != "none":
+                eff_source, eff_hess = _apply_transform_to_temp_model_dir(
                     ctx.source_dir,
                     topo,
                     candidate.recipe,
-                    SharedModelAssets(topo.behavior_fingerprint, "", "", diag_hessian=diag_h),
+                    SharedModelAssets(topo.behavior_fingerprint, "", "", diag_hessian=dict(diag_h)),
                     xform_tmp_dir,
+                    verify_parity=False,
+                )
+            if eff_hess:
+                imatrix_dir.mkdir(parents=True, exist_ok=True)
+                imatrix_path = write_gguf_imatrix(
+                    eff_hess,
+                    imatrix_dir / "imatrix.dat",
+                    tie_word_embeddings=topo.arch.tie_word_embeddings,
                 )
             stream_quantize_gguf(
                 eff_source,
@@ -650,6 +961,8 @@ class GGUFCodec(QuantCodec):
                 ftype=ftype,
                 imatrix=imatrix_path,
                 tensor_types=tensor_types or None,
+                output_tensor_type=out_t_type,
+                token_embedding_type=tok_emb_type,
                 test_mode=ctx.test_mode,
             )
             assert_gguf_matches_digests(part_gguf, candidate.per_tensor_compressed_sha256)

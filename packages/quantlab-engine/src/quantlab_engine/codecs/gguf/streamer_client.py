@@ -182,8 +182,61 @@ def build_header_and_manifest(
 
     instance.generate_extra_tensors = tracked_extra_tensors
 
-    # Prepare tensors & metadata purely lazily (0 B weight payload written)
-    instance.prepare_tensors()
+    # Header-only metadata stub: avoids eagerly materializing 14–140 GiB of weights inside
+    # llama.cpp's prepare_tensors() / gguf.quants.quantize() / gguf_writer.tensors!
+    class _MetaTensorStub:
+        __slots__ = ("dtype", "nbytes", "shape")
+
+        def __init__(self, shape: tuple[int, ...], dtype: np.dtype[Any], nbytes: int) -> None:
+            self.shape = shape
+            self.dtype = dtype
+            self.nbytes = nbytes
+
+        def byteswap(self, inplace: bool = False) -> _MetaTensorStub:
+            _ = inplace
+            return self
+
+    orig_add_tensor = instance.gguf_writer.add_tensor
+
+    def header_only_add_tensor(
+        name: str,
+        tensor: Any,
+        raw_shape: Any = None,
+        raw_dtype: Any = None,
+        tensor_endianess: Any = None,
+    ) -> None:
+        _ = tensor_endianess
+        if instance.gguf_writer.tensor_filter is not None and not instance.gguf_writer.tensor_filter(name):
+            return
+        shape = raw_shape if raw_shape is not None else tensor.shape
+        instance.gguf_writer.add_tensor_info(name, shape, tensor.dtype, int(tensor.nbytes), raw_dtype=raw_dtype)
+
+    orig_gguf_quantize = gguf.quants.quantize
+
+    def lazy_meta_quantize(data: Any, qtype: Any) -> Any:
+        raw_shape = tuple(int(d) for d in data.shape)
+        n_elems = 1
+        for d in raw_shape:
+            n_elems *= d
+        if qtype == gguf.GGMLQuantizationType.F32:
+            return _MetaTensorStub(raw_shape, np.dtype(np.float32), n_elems * 4)
+        if qtype == gguf.GGMLQuantizationType.F16:
+            return _MetaTensorStub(raw_shape, np.dtype(np.float16), n_elems * 2)
+        if qtype == gguf.GGMLQuantizationType.BF16:
+            byte_shape = (*raw_shape[:-1], raw_shape[-1] * 2) if raw_shape else (2,)
+            return _MetaTensorStub(byte_shape, np.dtype(np.uint8), n_elems * 2)
+        if qtype == gguf.GGMLQuantizationType.F8_E4M3:
+            return _MetaTensorStub(raw_shape, np.dtype(np.uint8), n_elems)
+        return orig_gguf_quantize(data, qtype)
+
+    instance.gguf_writer.add_tensor = header_only_add_tensor
+    gguf.quants.quantize = lazy_meta_quantize
+    try:
+        # Prepare tensors & metadata purely lazily (0 B weight payload loaded or retained in RAM)
+        instance.prepare_tensors()
+    finally:
+        gguf.quants.quantize = orig_gguf_quantize
+        instance.gguf_writer.add_tensor = orig_add_tensor
     instance.prepare_metadata(vocab_only=False)
 
     out_header_gguf.parent.mkdir(parents=True, exist_ok=True)
@@ -260,6 +313,28 @@ def build_header_and_manifest(
     }
 
 
+_GGML_TENSOR_TYPE_TO_OPTION: dict[str, str] = {
+    "Q4_K": "Q4_K_S",
+    "Q5_K": "Q5_K_S",
+    "Q6_K": "Q6_K",
+    "Q8_0": "Q8_0",
+    "Q4_0": "Q4_K_S",
+    "Q4_1": "Q4_K_S",
+    "Q5_0": "Q5_K_S",
+    "Q5_1": "Q5_K_S",
+    "IQ4_NL": "Q4_K_S",
+    "IQ4_XS": "Q4_K_S",
+    "F16": "Q8_0",
+    "BF16": "Q8_0",
+    "F32": "Q8_0",
+}
+
+
+def _assert_ggml_tensor_type_floor(ttype: str, *, test_mode: bool = False) -> None:
+    mapped = _GGML_TENSOR_TYPE_TO_OPTION.get(ttype.strip().upper(), ttype)
+    assert_min_bits_per_weight(mapped, test_mode=test_mode)
+
+
 def stream_quantize_gguf(
     model_dir: Path,
     out_gguf: Path,
@@ -275,13 +350,13 @@ def stream_quantize_gguf(
     """Stream HF safetensors directly into a quantized GGUF via quantlab-gguf-streamer (0 B base-bf16.gguf)."""
     assert_min_bits_per_weight(ftype, test_mode=test_mode)
     if output_tensor_type:
-        assert_min_bits_per_weight(output_tensor_type, test_mode=test_mode)
+        _assert_ggml_tensor_type_floor(output_tensor_type, test_mode=test_mode)
     if token_embedding_type:
-        assert_min_bits_per_weight(token_embedding_type, test_mode=test_mode)
+        _assert_ggml_tensor_type_floor(token_embedding_type, test_mode=test_mode)
     for spec in tensor_types or []:
         if "=" in spec:
             _, ttype = spec.split("=", 1)
-            assert_min_bits_per_weight(ttype, test_mode=test_mode)
+            _assert_ggml_tensor_type_floor(ttype, test_mode=test_mode)
 
     streamer_bin = shutil.which("quantlab-gguf-streamer") or str(_llama_dir() / "bin" / "quantlab-gguf-streamer")
     if not Path(streamer_bin).exists():
