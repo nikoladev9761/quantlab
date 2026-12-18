@@ -20,8 +20,12 @@ _BLK_RE = re.compile(r"^blk\.(\d+)\.(.+)$")
 _GGUF_TO_HF_LAYER: dict[str, str] = {
     "attn_q.weight": "self_attn.q_proj.weight",
     "attn_q.bias": "self_attn.q_proj.bias",
+    "attn_q_norm.weight": "self_attn.q_norm.weight",
+    "attn_q_norm.bias": "self_attn.q_norm.bias",
     "attn_k.weight": "self_attn.k_proj.weight",
     "attn_k.bias": "self_attn.k_proj.bias",
+    "attn_k_norm.weight": "self_attn.k_norm.weight",
+    "attn_k_norm.bias": "self_attn.k_norm.bias",
     "attn_v.weight": "self_attn.v_proj.weight",
     "attn_v.bias": "self_attn.v_proj.bias",
     "attn_output.weight": "self_attn.o_proj.weight",

@@ -38,6 +38,99 @@ def default_worker_image() -> str:
     return DEFAULT_WORKER_IMAGE
 
 
+def default_gpucheck_image() -> str:
+    """Resolve gpucheck image ref (env override > stamped release config > dev default)."""
+    env_img = os.environ.get("QUANTLAB_GPUCHECK_IMAGE", "").strip()
+    if env_img:
+        return env_img
+    from quantlab_client.services.key_client import _load_embedded_pubkeys
+
+    embedded = _load_embedded_pubkeys()
+    if embedded.get("configured") is True:
+        stamped_img = str(embedded.get("gpucheck_image", "")).strip()
+        if stamped_img:
+            return stamped_img
+    return DEFAULT_GPUCHECK_IMAGE
+
+
+def run_wsl_shutdown(timeout_s: float = 20.0) -> tuple[bool, str]:
+    """Run `wsl --shutdown` on Windows so new .wslconfig limits take effect cleanly."""
+    if os.name != "nt":
+        return True, "Non-Windows host (wsl --shutdown not applicable)"
+    try:
+        proc = subprocess.run(
+            ["wsl", "--shutdown"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+            creationflags=_NO_WINDOW_FLAGS,
+        )
+        out = (proc.stdout + "\n" + proc.stderr).strip()
+        return proc.returncode == 0, out or "WSL2 shut down cleanly."
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+
+
+def run_geometry_probe_in_docker(
+    *,
+    source_dir: Path | None,
+    hf_repo_id: str | None = None,
+    extended: bool = False,
+    image: str | None = None,
+    data_volume: str = DEFAULT_DATA_VOLUME,
+    timeout_s: float = 90.0,
+) -> tuple[bool, dict[str, object] | str]:
+    """Run the 15-second live model-geometry probe inside the worker container (§6.1b)."""
+    import json
+
+    eff_image = image or default_worker_image()
+    cmd: list[str] = [
+        "docker",
+        "run",
+        "--rm",
+        "--gpus",
+        "all",
+        "--tmpfs",
+        "/tmp/quantlab:rw,noexec,nosuid,size=2g,mode=1777",
+        "-v",
+        f"{data_volume}:/data",
+    ]
+    if source_dir is not None:
+        cmd.extend(["-v", f"{_docker_mount_path(source_dir)}:/source:ro"])
+        model_arg = "/source"
+    elif hf_repo_id:
+        model_arg = hf_repo_id
+    else:
+        return False, "No model source provided for live geometry probe."
+
+    cmd.extend([eff_image, "probe", "--model", model_arg])
+    if extended:
+        cmd.append("--extended")
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+            creationflags=_NO_WINDOW_FLAGS,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()
+            return False, err[-400:] or f"probe exited with code {proc.returncode}"
+        raw_out = proc.stdout.strip()
+        start = raw_out.find("{")
+        end = raw_out.rfind("}")
+        if start < 0 or end <= start:
+            return False, f"No JSON payload in probe output: {raw_out[:200]}"
+        parsed = json.loads(raw_out[start : end + 1])
+        return True, parsed
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return False, str(exc)
+
+
 def aligned_docker_shm_bytes(ram_limit_bytes: int) -> int:
     """Compute --shm-size bounded cleanly by min(16 GiB, max(1 GiB, ram_limit // 2)) (F-15)."""
     return min(16 * _GIB, max(1 * _GIB, int(ram_limit_bytes) // 2))
@@ -208,7 +301,7 @@ def run_worker_doctor(image: str = DEFAULT_WORKER_IMAGE, timeout_s: float = 120.
                 "--gpus",
                 "all",
                 "--tmpfs",
-                "/tmp/quantlab:rw,noexec,nosuid,size=2g",
+                "/tmp/quantlab:rw,noexec,nosuid,size=2g,mode=1777",
                 "-v",
                 f"{DEFAULT_DATA_VOLUME}:/data",
                 image,
@@ -263,7 +356,7 @@ def build_docker_serve_cmd(
         f"--memory-swap={swap_gb}g",
         f"--shm-size={shm_gb}g",
         "--tmpfs",
-        "/tmp/quantlab:rw,noexec,nosuid,size=2g",
+        "/tmp/quantlab:rw,noexec,nosuid,size=2g,mode=1777",
         "-v",
         f"{data_volume}:/data",
         "-v",

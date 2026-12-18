@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 from quantlab_core.gate_kernel import (
+    GATE_CONSTANTS,
     collect_topic_items,
     partition_task_outcomes,
     required_tasks_for_topics,
 )
+from quantlab_core.gate_kernel.split import _stable_unit_float
 from quantlab_core.ir import (
     ArtifactExamTarget,
     ExamItemRecord,
@@ -25,6 +28,40 @@ from quantlab_core.ports import QuantCodec
 from quantlab_engine.cache import BaselineCache, compute_numerics_key
 from quantlab_engine.eval_daemon.daemon import PersistentEvalDaemon
 from quantlab_engine.scheduler.export_store import load_distilled_items_gz
+
+
+def _dev_raw_fetch_limit(dev_limit: int) -> int:
+    """Over-fetch enough leading docs so filtering to the 80% scoring split yields dev_limit items."""
+    lim = max(1, int(dev_limit))
+    return max(lim + 10, math.ceil(lim * 1.4))
+
+
+def _select_aligned_dev_scoring_items(
+    items: list[ExamItemRecord],
+    *,
+    task_id: str,
+    dev_limit: int,
+) -> list[ExamItemRecord]:
+    """Select identical Quick Preview (dev) scoring-split docs for Source & harvested Artifact exams.
+
+    Uses the per-item split-v1 hash threshold (`u >= qualification_fraction`) ordered by
+    `(stratum, doc_id)` so selection is strictly inside the 80% scoring split AND invariant to
+    whether `items` came from a full harvested task or a bounded live `dev` fetch.
+    """
+    if not items:
+        return []
+    split_seed = int(GATE_CONSTANTS["split_seed"])
+    q_frac = float(GATE_CONSTANTS["qualification_fraction"])
+    ordered = sorted(items, key=lambda it: (it.stratum, int(it.doc_id), it.prompt_sha256_64))
+    scoring = [
+        it
+        for it in ordered
+        if _stable_unit_float(split_seed, task_id, str(it.stratum), int(it.doc_id)) >= q_frac
+    ]
+    if not scoring:
+        part = partition_task_outcomes(ordered, task_id=task_id)
+        scoring = [ordered[i] for i in part.all_scoring_indices] or ordered
+    return scoring[: max(1, int(dev_limit))]
 
 
 class ExamRunner:
@@ -53,7 +90,7 @@ class ExamRunner:
         cache_keys: dict[str, str] = {}
         by_task: dict[str, list[ExamItemRecord]] = {}
         is_full = spec.suite_mode == "full"
-        limit = None if is_full else dev_limit
+        live_limit = None if is_full else _dev_raw_fetch_limit(dev_limit)
 
         if isinstance(target, ArtifactExamTarget):
             # Harvest already-gated distilled items/candidate.jsonl.gz first (0 GPU time on covered items!)
@@ -68,23 +105,22 @@ class ExamRunner:
                     if is_full:
                         by_task[t] = harvested[t]
                     else:
-                        # Quick Preview samples strictly inside 80% scoring split from harvested items
-                        part = partition_task_outcomes(harvested[t], task_id=t)
-                        score_items = [harvested[t][i] for i in part.all_scoring_indices]
-                        by_task[t] = score_items[:dev_limit]
+                        by_task[t] = _select_aligned_dev_scoring_items(
+                            harvested[t], task_id=t, dev_limit=dev_limit
+                        )
                     cache_keys[t] = f"reused:{art_dir / 'items' / 'candidate.jsonl.gz'}"
                 elif t.startswith("mmlu_") and "mmlu" in harvested and harvested["mmlu"]:
                     sub_items = [
                         it for it in harvested["mmlu"] if it.stratum in (t, t[len("mmlu_") :])
                     ]
                     if sub_items:
-                        part = partition_task_outcomes(sub_items, task_id=t)
-                        picked = (
+                        by_task[t] = (
                             sub_items
                             if is_full
-                            else [sub_items[i] for i in part.all_scoring_indices][:dev_limit]
+                            else _select_aligned_dev_scoring_items(
+                                sub_items, task_id=t, dev_limit=dev_limit
+                            )
                         )
-                        by_task[t] = picked
                         cache_keys[t] = f"reused:{art_dir / 'items' / 'candidate.jsonl.gz'}#{t}"
                     else:
                         uncovered_tasks.append(t)
@@ -102,14 +138,15 @@ class ExamRunner:
                     uncovered_tasks,
                     codec=codec,
                     candidate=art_dir,
-                    limit=limit,
+                    limit=live_limit,
                 )
                 for k, v in scored.items():
                     if is_full:
                         by_task[k] = v
                     else:
-                        part = partition_task_outcomes(v, task_id=k)
-                        by_task[k] = [v[i] for i in part.all_scoring_indices][:dev_limit] or v[:dev_limit]
+                        by_task[k] = _select_aligned_dev_scoring_items(
+                            v, task_id=k, dev_limit=dev_limit
+                        )
 
         else:
             # SourceExamTarget: check whole-task BaselineCache (only for Full Baseline Mode!)
@@ -138,7 +175,7 @@ class ExamRunner:
 
             if missing_tasks:
                 scored = self.daemon.score_items_for_exam(
-                    model_source, topo, missing_tasks, limit=limit
+                    model_source, topo, missing_tasks, limit=live_limit
                 )
                 for tname, recs in scored.items():
                     if is_full:
@@ -158,8 +195,9 @@ class ExamRunner:
                         if pop_key:
                             cache_keys[tname] = pop_key
                     else:
-                        part = partition_task_outcomes(recs, task_id=tname)
-                        by_task[tname] = [recs[i] for i in part.all_scoring_indices][:dev_limit] or recs[:dev_limit]
+                        by_task[tname] = _select_aligned_dev_scoring_items(
+                            recs, task_id=tname, dev_limit=dev_limit
+                        )
 
         # Group harvested/evaluated items by TopicId (partitioned per underlying task_id for split-v1 parity)
         raw_by_topic: dict[TopicId, list[ExamItemRecord]] = {}

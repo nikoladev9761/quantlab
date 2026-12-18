@@ -68,6 +68,7 @@ class StatisticsPage(QWidget):
 
     manage_key_clicked = Signal()
     select_model_clicked = Signal()
+    resume_job_requested = Signal(object)  # StoredJobRecord
 
     def __init__(self, job_store: JobStore, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -107,9 +108,9 @@ class StatisticsPage(QWidget):
 
         # Recent Local Job History Card
         history_card = Card("Recent Optimization Jobs (Local Store)")
-        self.history_table = QTableWidget(0, 5)
+        self.history_table = QTableWidget(0, 6)
         self.history_table.setHorizontalHeaderLabels(
-            ["Job ID", "Model Source", "Formats", "Suite", "Status"]
+            ["Job ID", "Model Source", "Formats", "Suite", "Status", "Action"]
         )
         self.history_table.verticalHeader().setVisible(False)
         self.history_table.setShowGrid(False)
@@ -118,7 +119,7 @@ class StatisticsPage(QWidget):
         hdr = self.history_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        for col in (2, 3, 4):
+        for col in (2, 3, 4, 5):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         self.history_table.setMinimumHeight(140)
         history_card.body_layout.addWidget(self.history_table)
@@ -180,3 +181,11 @@ class StatisticsPage(QWidget):
             st_item = QTableWidgetItem(rec.status)
             st_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.history_table.setItem(r, 4, st_item)
+            if rec.status.upper() in ("RUNNING", "CANCELLED", "PARTIAL", "FAILED"):
+                res_btn = make_button("Resume", variant="primary", small=True)
+                res_btn.clicked.connect(lambda _checked=False, _rec=rec: self.resume_job_requested.emit(_rec))
+                self.history_table.setCellWidget(r, 5, res_btn)
+            else:
+                done_item = QTableWidgetItem("—")
+                done_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.history_table.setItem(r, 5, done_item)

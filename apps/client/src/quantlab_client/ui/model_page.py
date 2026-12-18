@@ -82,7 +82,7 @@ class ModelPage(QWidget):
         m_row = QHBoxLayout()
         m_row.setSpacing(8)
         self.model_path_edit = QLineEdit()
-        self.model_path_edit.setPlaceholderText("Select local Hugging Face safetensors folder (e.g., D:\\Models\\Llama-3.1-8B-Instruct)…")
+        self.model_path_edit.setPlaceholderText("Local safetensors folder OR Hugging Face repo (e.g., Qwen/Qwen2.5-7B-Instruct)…")
         self.model_path_edit.returnPressed.connect(self.trigger_inspect)
         self.source_badge = make_badge("Not inspected", "muted")
         m_row.addWidget(self.model_path_edit, 1)
@@ -387,7 +387,7 @@ class ModelPage(QWidget):
         self.inspect_card.set_border_tone("")
         self.summary_label.setText("Inspecting safetensors headers in background (0 B weights loaded)…")
         self._inspector.inspect_async(
-            Path(m_txt),
+            m_txt,
             Path(self.export_path_edit.text().strip() or str(Path.home())),
             self.selected_codecs(),
             suite=self.suite_combo.currentText(),
@@ -409,22 +409,26 @@ class ModelPage(QWidget):
         self.error_block.setVisible(False)
         self.inspect_kv.setVisible(True)
 
+        src_prefix = "HF Hub" if outcome.hf_repo_id else "NVMe"
         if is_fp32:
-            set_badge(self.source_badge, f"FP32 · {size_gib:.1f} GiB · {n_shards} shard(s)", "blue")
+            set_badge(self.source_badge, f"{src_prefix} · FP32 · {size_gib:.1f} GiB · {n_shards} shard(s)", "blue")
             set_badge(self.inspect_badge, "AUTO-CAST", "blue")
             dtype_display = f"{dtypes_str} ({size_gib:.1f} GiB) → stream as bf16"
         else:
-            set_badge(self.source_badge, f"NVMe · {size_gib:.1f} GiB · {n_shards} shard(s)", "green")
+            set_badge(self.source_badge, f"{src_prefix} · {size_gib:.1f} GiB · {n_shards} shard(s)", "green")
             set_badge(self.inspect_badge, "HEADER OK", "green")
             dtype_display = f"{topo.param_count / 1e9:.2f}B · {dtypes_str} · {size_gib:.1f} GiB"
 
         arch_str = f"{topo.arch.arch_family} ({topo.arch.norm_kind} · {topo.arch.num_hidden_layers} layers)"
         coupled_str = "{q,k,v}_proj & {gate,up}_proj locked"
-        try:
-            lic = detect_model_license(outcome.model_dir)
-            lic_str = f"{lic.spdx_id} (NOTICE auto-propagated)" if lic.spdx_id else "Local checkpoint"
-        except Exception:  # noqa: BLE001
-            lic_str = "Local checkpoint"
+        if outcome.hf_repo_id:
+            lic_str = f"HF Hub ({outcome.hf_repo_id})"
+        else:
+            try:
+                lic = detect_model_license(outcome.model_dir)
+                lic_str = f"{lic.spdx_id} (NOTICE auto-propagated)" if lic.spdx_id else "Local checkpoint"
+            except Exception:  # noqa: BLE001
+                lic_str = "Local checkpoint"
 
         self.inspect_kv.set_value("Architecture", arch_str)
         self.inspect_kv.set_value("Params / Dtype", dtype_display)

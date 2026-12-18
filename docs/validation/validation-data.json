@@ -107,192 +107,1093 @@
     },
     "vram_within_v_use": true
   },
-  "engine_version": "0.1.0",
-  "generated_at": "2026-12-04T02:03:34.511779+00:00",
+  "empirical_13b": {
+    "all_candidates": [
+      {
+        "alpha_used": 0.026,
+        "codec_id": "awq",
+        "handle_kind": "digest_verified_recipe",
+        "kld": 0.056175,
+        "lb_avg": 0.844353,
+        "passed": false,
+        "ratio_avg": 0.948945,
+        "runtime_check": null,
+        "screens": [
+          {
+            "details": "digest_handle learned=280, bad_params=0, missing_or_invalid_digests=0",
+            "kind": "awq_scale_search",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 280.0
+          },
+          {
+            "details": "Calibration DPI Top-128 + p_tail KLD",
+            "kind": "kld",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 0.056175
+          }
+        ],
+        "status": "NO_PASS",
+        "variant_id": "W4_g128"
+      },
+      {
+        "alpha_used": 0.014,
+        "codec_id": "awq",
+        "handle_kind": "digest_verified_recipe",
+        "kld": 0.043329,
+        "lb_avg": 0.990277,
+        "passed": true,
+        "ratio_avg": 1.04487,
+        "runtime_check": {
+          "details": "vLLM max_model_len=2050 ppl=11.9492 vs hf_ref_ppl=11.9483 (rel_diff=0.01%, n_tokens=1469)",
+          "metric_name": "vllm_ppl_rel_diff",
+          "passed": true,
+          "threshold": 0.02,
+          "value": 7.6e-05,
+          "warning": ""
+        },
+        "screens": [
+          {
+            "details": "digest_handle learned=280, bad_params=0, missing_or_invalid_digests=0",
+            "kind": "awq_scale_search",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 280.0
+          },
+          {
+            "details": "Calibration DPI Top-128 + p_tail KLD",
+            "kind": "kld",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 0.043329
+          }
+        ],
+        "status": "PASS",
+        "variant_id": "W4_g64"
+      },
+      {
+        "alpha_used": 0.026,
+        "codec_id": "fp8",
+        "handle_kind": "digest_verified_recipe",
+        "kld": 0.004126,
+        "lb_avg": 0.839393,
+        "passed": false,
+        "ratio_avg": 0.956505,
+        "runtime_check": null,
+        "screens": [
+          {
+            "details": "digest_handle paired_fp8=280, invalid_digests=0, bad_ignored=0",
+            "kind": "fp8_header_dtype",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 280.0
+          },
+          {
+            "details": "Calibration DPI Top-128 + p_tail KLD",
+            "kind": "kld",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 0.004126
+          }
+        ],
+        "status": "NO_PASS",
+        "variant_id": "FP8_DYNAMIC"
+      },
+      {
+        "alpha_used": 0.026,
+        "codec_id": "gguf",
+        "handle_kind": "digest_verified_recipe",
+        "kld": 0.018789,
+        "lb_avg": 0.767438,
+        "passed": false,
+        "ratio_avg": 0.914924,
+        "runtime_check": null,
+        "screens": [
+          {
+            "details": "digest_handle tensors=363, invalid_digests=0, missing_qtypes=0, sub4_qtypes=0",
+            "kind": "gguf_quantizer_crc",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 363.0
+          },
+          {
+            "details": "Calibration DPI Top-128 + p_tail KLD",
+            "kind": "kld",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 0.018789
+          }
+        ],
+        "status": "NO_PASS",
+        "variant_id": "Q4_K_M+imatrix"
+      },
+      {
+        "alpha_used": 0.014,
+        "codec_id": "gguf",
+        "handle_kind": "digest_verified_recipe",
+        "kld": 0.006458,
+        "lb_avg": 0.868022,
+        "passed": false,
+        "ratio_avg": 1.021109,
+        "runtime_check": null,
+        "screens": [
+          {
+            "details": "digest_handle tensors=363, invalid_digests=0, missing_qtypes=0, sub4_qtypes=0",
+            "kind": "gguf_quantizer_crc",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 363.0
+          },
+          {
+            "details": "Calibration DPI Top-128 + p_tail KLD",
+            "kind": "kld",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 0.006458
+          }
+        ],
+        "status": "NO_PASS",
+        "variant_id": "Q5_K_M+imatrix"
+      },
+      {
+        "alpha_used": 0.007,
+        "codec_id": "gguf",
+        "handle_kind": "digest_verified_recipe",
+        "kld": 0.003093,
+        "lb_avg": 0.803468,
+        "passed": false,
+        "ratio_avg": 0.949632,
+        "runtime_check": null,
+        "screens": [
+          {
+            "details": "digest_handle tensors=363, invalid_digests=0, missing_qtypes=0, sub4_qtypes=0",
+            "kind": "gguf_quantizer_crc",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 363.0
+          },
+          {
+            "details": "Calibration DPI Top-128 + p_tail KLD",
+            "kind": "kld",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 0.003093
+          }
+        ],
+        "status": "NO_PASS",
+        "variant_id": "Q6_K+imatrix"
+      },
+      {
+        "alpha_used": 0.003,
+        "codec_id": "gguf",
+        "handle_kind": "digest_verified_recipe",
+        "kld": 0.000743,
+        "lb_avg": 1.0,
+        "passed": true,
+        "ratio_avg": 1.001375,
+        "runtime_check": {
+          "details": "ngl=32, ppl=9.0553, llama_nll=2.2034, ref_nll=2.1957, delta_nll=0.0077, bench=[pp128=547.5 tok/s, tg32=14.5 tok/s]",
+          "metric_name": "llama_delta_nll",
+          "passed": true,
+          "threshold": 0.25,
+          "value": 0.007664,
+          "warning": ""
+        },
+        "screens": [
+          {
+            "details": "digest_handle tensors=363, invalid_digests=0, missing_qtypes=0, sub4_qtypes=0",
+            "kind": "gguf_quantizer_crc",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 363.0
+          },
+          {
+            "details": "Calibration DPI Top-128 + p_tail KLD",
+            "kind": "kld",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 0.000743
+          }
+        ],
+        "status": "PASS",
+        "variant_id": "Q8_0+imatrix"
+      }
+    ],
+    "arch_family": "llama",
+    "codecs": [
+      {
+        "alpha_used": 0.014,
+        "artifact_bytes": 7497794099,
+        "codec_id": "awq",
+        "handle_kind": "digest_verified_recipe",
+        "has_model_card": true,
+        "has_verified_seal": true,
+        "kld": 0.043329,
+        "lb_avg": 0.990277,
+        "ratio_avg": 1.04487,
+        "report_artifact_id": "awq-W4_g64",
+        "report_schema": "2.5",
+        "report_sha256": "cb74cf0f20ef4928af58b98be5dd28b1b3cd386107d845ab32601b3fe838536b",
+        "runtime_check": {
+          "details": "vLLM max_model_len=2050 ppl=11.9492 vs hf_ref_ppl=11.9483 (rel_diff=0.01%, n_tokens=1469)",
+          "metric_name": "vllm_ppl_rel_diff",
+          "passed": true,
+          "threshold": 0.02,
+          "value": 7.6e-05,
+          "warning": ""
+        },
+        "screens": [
+          {
+            "details": "digest_handle learned=280, bad_params=0, missing_or_invalid_digests=0",
+            "kind": "awq_scale_search",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 280.0
+          },
+          {
+            "details": "Calibration DPI Top-128 + p_tail KLD",
+            "kind": "kld",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 0.043329
+          }
+        ],
+        "size_ratio_vs_bf16": 0.288,
+        "task_results": [
+          {
+            "baseline_acc": 0.531798,
+            "candidate_acc": 0.527412,
+            "floor": 0.9,
+            "informative": true,
+            "is_user_topic": false,
+            "lb_ratio": 0.964947,
+            "n_qual": 228,
+            "n_scoring": 912,
+            "passed": true,
+            "ratio": 0.991753,
+            "small_slice_floor_used": false,
+            "task_id": "mmlu"
+          },
+          {
+            "baseline_acc": 0.4375,
+            "candidate_acc": 0.5,
+            "floor": 0.9,
+            "informative": true,
+            "is_user_topic": false,
+            "lb_ratio": 1.0,
+            "n_qual": 4,
+            "n_scoring": 16,
+            "passed": true,
+            "ratio": 1.142857,
+            "small_slice_floor_used": false,
+            "task_id": "arc_challenge"
+          },
+          {
+            "baseline_acc": 0.625,
+            "candidate_acc": 0.625,
+            "floor": 0.9,
+            "informative": true,
+            "is_user_topic": false,
+            "lb_ratio": 1.0,
+            "n_qual": 4,
+            "n_scoring": 16,
+            "passed": true,
+            "ratio": 1.0,
+            "small_slice_floor_used": false,
+            "task_id": "hellaswag"
+          }
+        ],
+        "variant_id": "W4_g64",
+        "write_amplification": 1.0
+      },
+      {
+        "alpha_used": 0.003,
+        "artifact_bytes": 13831352132,
+        "codec_id": "gguf",
+        "handle_kind": "digest_verified_recipe",
+        "has_model_card": true,
+        "has_verified_seal": true,
+        "kld": 0.000743,
+        "lb_avg": 1.0,
+        "ratio_avg": 1.001375,
+        "report_artifact_id": "gguf-Q8_0_imatrix",
+        "report_schema": "2.5",
+        "report_sha256": "452a8e5a1d6c3fd9c70d8dd5c1c9f3ddb4c490a0463e7104b7bf61dd4d6ad7c7",
+        "runtime_check": {
+          "details": "ngl=32, ppl=9.0553, llama_nll=2.2034, ref_nll=2.1957, delta_nll=0.0077, bench=[pp128=547.5 tok/s, tg32=14.5 tok/s]",
+          "metric_name": "llama_delta_nll",
+          "passed": true,
+          "threshold": 0.25,
+          "value": 0.007664,
+          "warning": ""
+        },
+        "screens": [
+          {
+            "details": "digest_handle tensors=363, invalid_digests=0, missing_qtypes=0, sub4_qtypes=0",
+            "kind": "gguf_quantizer_crc",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 363.0
+          },
+          {
+            "details": "Calibration DPI Top-128 + p_tail KLD",
+            "kind": "kld",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 0.000743
+          }
+        ],
+        "size_ratio_vs_bf16": 0.5313,
+        "task_results": [
+          {
+            "baseline_acc": 0.531798,
+            "candidate_acc": 0.533991,
+            "floor": 0.9,
+            "informative": true,
+            "is_user_topic": false,
+            "lb_ratio": 1.0,
+            "n_qual": 228,
+            "n_scoring": 912,
+            "passed": true,
+            "ratio": 1.004124,
+            "small_slice_floor_used": false,
+            "task_id": "mmlu"
+          },
+          {
+            "baseline_acc": 0.4375,
+            "candidate_acc": 0.4375,
+            "floor": 0.9,
+            "informative": true,
+            "is_user_topic": false,
+            "lb_ratio": 1.0,
+            "n_qual": 4,
+            "n_scoring": 16,
+            "passed": true,
+            "ratio": 1.0,
+            "small_slice_floor_used": false,
+            "task_id": "arc_challenge"
+          },
+          {
+            "baseline_acc": 0.625,
+            "candidate_acc": 0.625,
+            "floor": 0.9,
+            "informative": true,
+            "is_user_topic": false,
+            "lb_ratio": 1.0,
+            "n_qual": 4,
+            "n_scoring": 16,
+            "passed": true,
+            "ratio": 1.0,
+            "small_slice_floor_used": false,
+            "task_id": "hellaswag"
+          }
+        ],
+        "variant_id": "Q8_0+imatrix",
+        "write_amplification": 1.0
+      }
+    ],
+    "elapsed_s": 11343.11,
+    "limit_per_task": 20,
+    "model_id": "NousResearch/Llama-2-13b-chat-hf",
+    "num_layers": 40,
+    "param_count": 13015866880,
+    "peak_rss_bytes": 25677611008,
+    "peak_vram_bytes": 12817558528,
+    "shm_leaked_bytes": 0,
+    "source_bytes": 26031738880,
+    "status": "COMPLETE",
+    "time_estimate": {
+      "conditional_addons": {
+        "cached_baseline_delta_s": -2006.7,
+        "full_borderline_fallback_s": 2216.3,
+        "futility_block1_fail_s": 510.7
+      },
+      "decode_offload_warning": null,
+      "eval_pass_s": 2006.7,
+      "gsm8k_eval_s": 0.0,
+      "point_estimate_s": 9123.2,
+      "primary_high_s": 9761.9,
+      "primary_low_s": 8484.6,
+      "primary_window_width_s": 1277.3,
+      "probe_calibrated": true,
+      "stage_breakdown_s": {
+        "baseline": 2006.7,
+        "profiler": 467.5,
+        "track:awq": 2464.2,
+        "track:fp8": 2062.0,
+        "track:gguf": 2122.8
+      }
+    },
+    "track_errors": {},
+    "v_use_bytes": 14025765684,
+    "vram_within_v_use": true
+  },
+  "empirical_8b": {
+    "all_candidates": [
+      {
+        "alpha_used": 0.026,
+        "codec_id": "awq",
+        "handle_kind": "shm_buffer",
+        "kld": 0.117981,
+        "lb_avg": 0.993091,
+        "passed": true,
+        "ratio_avg": 1.001101,
+        "runtime_check": {
+          "details": "vLLM max_model_len=2050 ppl=19.6810 vs hf_ref_ppl=19.6792 (rel_diff=0.01%, n_tokens=1124)",
+          "metric_name": "vllm_ppl_rel_diff",
+          "passed": true,
+          "threshold": 0.02,
+          "value": 9.2e-05,
+          "warning": ""
+        },
+        "screens": [
+          {
+            "details": "packed=252, missing_companions=0, bad_ignored=0, cfg_ok=True, scales_ok=True, sha_ok=True",
+            "kind": "awq_scale_search",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 252.0
+          },
+          {
+            "details": "Calibration DPI Top-128 + p_tail KLD",
+            "kind": "kld",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 0.117981
+          }
+        ],
+        "status": "PASS",
+        "variant_id": "W4_g128"
+      },
+      {
+        "alpha_used": 0.026,
+        "codec_id": "fp8",
+        "handle_kind": "digest_verified_recipe",
+        "kld": 0.058364,
+        "lb_avg": 0.992835,
+        "passed": true,
+        "ratio_avg": 0.997063,
+        "runtime_check": {
+          "details": "vLLM max_model_len=2050 ppl=19.0070 vs hf_ref_ppl=18.7833 (rel_diff=1.19%, n_tokens=1124)",
+          "metric_name": "vllm_ppl_rel_diff",
+          "passed": true,
+          "threshold": 0.02,
+          "value": 0.01191,
+          "warning": ""
+        },
+        "screens": [
+          {
+            "details": "digest_handle paired_fp8=252, invalid_digests=0, bad_ignored=0",
+            "kind": "fp8_header_dtype",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 252.0
+          },
+          {
+            "details": "Calibration DPI Top-128 + p_tail KLD",
+            "kind": "kld",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 0.058364
+          }
+        ],
+        "status": "PASS",
+        "variant_id": "FP8_DYNAMIC"
+      },
+      {
+        "alpha_used": 0.026,
+        "codec_id": "gguf",
+        "handle_kind": "shm_buffer",
+        "kld": 0.077919,
+        "lb_avg": 0.917397,
+        "passed": false,
+        "ratio_avg": 0.973532,
+        "runtime_check": null,
+        "screens": [
+          {
+            "details": "gguf_v3 magic_ok=True, tensors=399, sub4_tensors=0, sha_ok=True",
+            "kind": "gguf_quantizer_crc",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 399.0
+          },
+          {
+            "details": "Calibration DPI Top-128 + p_tail KLD",
+            "kind": "kld",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 0.077919
+          }
+        ],
+        "status": "NO_PASS",
+        "variant_id": "Q4_K_M+imatrix"
+      },
+      {
+        "alpha_used": 0.014,
+        "codec_id": "gguf",
+        "handle_kind": "shm_buffer",
+        "kld": 0.086972,
+        "lb_avg": 0.993727,
+        "passed": true,
+        "ratio_avg": 1.023164,
+        "runtime_check": {
+          "details": "ngl=37, ppl=8.0642, llama_nll=2.0874, ref_nll=2.0813, delta_nll=0.0061, bench=[pp128=5277.2 tok/s, tg32=127.8 tok/s]",
+          "metric_name": "llama_delta_nll",
+          "passed": true,
+          "threshold": 0.25,
+          "value": 0.006092,
+          "warning": ""
+        },
+        "screens": [
+          {
+            "details": "gguf_v3 magic_ok=True, tensors=399, sub4_tensors=0, sha_ok=True",
+            "kind": "gguf_quantizer_crc",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 399.0
+          },
+          {
+            "details": "Calibration DPI Top-128 + p_tail KLD",
+            "kind": "kld",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 0.086972
+          }
+        ],
+        "status": "PASS",
+        "variant_id": "Q5_K_M+imatrix"
+      }
+    ],
+    "arch_family": "qwen3",
+    "codecs": [
+      {
+        "alpha_used": 0.026,
+        "artifact_bytes": 6114674213,
+        "codec_id": "awq",
+        "handle_kind": "shm_buffer",
+        "has_model_card": true,
+        "has_verified_seal": true,
+        "kld": 0.117981,
+        "lb_avg": 0.993091,
+        "ratio_avg": 1.001101,
+        "report_artifact_id": "awq-W4_g128",
+        "report_schema": "2.5",
+        "report_sha256": "58a497959237367ad1c1d892e773052e06ca6417127b024c1d1a34b6d7aab59a",
+        "runtime_check": {
+          "details": "vLLM max_model_len=2050 ppl=19.6810 vs hf_ref_ppl=19.6792 (rel_diff=0.01%, n_tokens=1124)",
+          "metric_name": "vllm_ppl_rel_diff",
+          "passed": true,
+          "threshold": 0.02,
+          "value": 9.2e-05,
+          "warning": ""
+        },
+        "screens": [
+          {
+            "details": "packed=252, missing_companions=0, bad_ignored=0, cfg_ok=True, scales_ok=True, sha_ok=True",
+            "kind": "awq_scale_search",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 252.0
+          },
+          {
+            "details": "Calibration DPI Top-128 + p_tail KLD",
+            "kind": "kld",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 0.117981
+          }
+        ],
+        "size_ratio_vs_bf16": 0.3733,
+        "task_results": [
+          {
+            "baseline_acc": 0.746711,
+            "candidate_acc": 0.748355,
+            "floor": 0.9,
+            "informative": true,
+            "is_user_topic": false,
+            "lb_ratio": 0.986182,
+            "n_qual": 456,
+            "n_scoring": 1824,
+            "passed": true,
+            "ratio": 1.002203,
+            "small_slice_floor_used": false,
+            "task_id": "mmlu"
+          },
+          {
+            "baseline_acc": 0.59375,
+            "candidate_acc": 0.59375,
+            "floor": 0.9,
+            "informative": false,
+            "is_user_topic": false,
+            "lb_ratio": 0.809524,
+            "n_qual": 8,
+            "n_scoring": 32,
+            "passed": true,
+            "ratio": 1.0,
+            "small_slice_floor_used": false,
+            "task_id": "arc_challenge"
+          },
+          {
+            "baseline_acc": 0.625,
+            "candidate_acc": 0.625,
+            "floor": 0.9,
+            "informative": true,
+            "is_user_topic": false,
+            "lb_ratio": 1.0,
+            "n_qual": 8,
+            "n_scoring": 32,
+            "passed": true,
+            "ratio": 1.0,
+            "small_slice_floor_used": false,
+            "task_id": "hellaswag"
+          }
+        ],
+        "variant_id": "W4_g128",
+        "write_amplification": 1.0
+      },
+      {
+        "alpha_used": 0.026,
+        "artifact_bytes": 9457392141,
+        "codec_id": "fp8",
+        "handle_kind": "digest_verified_recipe",
+        "has_model_card": true,
+        "has_verified_seal": true,
+        "kld": 0.058364,
+        "lb_avg": 0.992835,
+        "ratio_avg": 0.997063,
+        "report_artifact_id": "fp8-FP8_DYNAMIC",
+        "report_schema": "2.5",
+        "report_sha256": "af070b4482b0d489fefc4a3592211a742c184af4a3d1c7db7c615696ba3ab5d6",
+        "runtime_check": {
+          "details": "vLLM max_model_len=2050 ppl=19.0070 vs hf_ref_ppl=18.7833 (rel_diff=1.19%, n_tokens=1124)",
+          "metric_name": "vllm_ppl_rel_diff",
+          "passed": true,
+          "threshold": 0.02,
+          "value": 0.01191,
+          "warning": ""
+        },
+        "screens": [
+          {
+            "details": "digest_handle paired_fp8=252, invalid_digests=0, bad_ignored=0",
+            "kind": "fp8_header_dtype",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 252.0
+          },
+          {
+            "details": "Calibration DPI Top-128 + p_tail KLD",
+            "kind": "kld",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 0.058364
+          }
+        ],
+        "size_ratio_vs_bf16": 0.5773,
+        "task_results": [
+          {
+            "baseline_acc": 0.746711,
+            "candidate_acc": 0.742325,
+            "floor": 0.9,
+            "informative": true,
+            "is_user_topic": false,
+            "lb_ratio": 0.98567,
+            "n_qual": 456,
+            "n_scoring": 1824,
+            "passed": true,
+            "ratio": 0.994126,
+            "small_slice_floor_used": false,
+            "task_id": "mmlu"
+          },
+          {
+            "baseline_acc": 0.59375,
+            "candidate_acc": 0.5625,
+            "floor": 0.9,
+            "informative": false,
+            "is_user_topic": false,
+            "lb_ratio": 0.823529,
+            "n_qual": 8,
+            "n_scoring": 32,
+            "passed": true,
+            "ratio": 0.947368,
+            "small_slice_floor_used": false,
+            "task_id": "arc_challenge"
+          },
+          {
+            "baseline_acc": 0.625,
+            "candidate_acc": 0.625,
+            "floor": 0.9,
+            "informative": true,
+            "is_user_topic": false,
+            "lb_ratio": 1.0,
+            "n_qual": 8,
+            "n_scoring": 32,
+            "passed": true,
+            "ratio": 1.0,
+            "small_slice_floor_used": false,
+            "task_id": "hellaswag"
+          }
+        ],
+        "variant_id": "FP8_DYNAMIC",
+        "write_amplification": 1.0
+      },
+      {
+        "alpha_used": 0.014,
+        "artifact_bytes": 5851166021,
+        "codec_id": "gguf",
+        "handle_kind": "shm_buffer",
+        "has_model_card": true,
+        "has_verified_seal": true,
+        "kld": 0.086972,
+        "lb_avg": 0.993727,
+        "ratio_avg": 1.023164,
+        "report_artifact_id": "gguf-Q5_K_M_imatrix",
+        "report_schema": "2.5",
+        "report_sha256": "6c33af96d4ac5e36d5e005b9b68aa16e5a5b62755d236357187b407e90df2140",
+        "runtime_check": {
+          "details": "ngl=37, ppl=8.0642, llama_nll=2.0874, ref_nll=2.0813, delta_nll=0.0061, bench=[pp128=5277.2 tok/s, tg32=127.8 tok/s]",
+          "metric_name": "llama_delta_nll",
+          "passed": true,
+          "threshold": 0.25,
+          "value": 0.006092,
+          "warning": ""
+        },
+        "screens": [
+          {
+            "details": "gguf_v3 magic_ok=True, tensors=399, sub4_tensors=0, sha_ok=True",
+            "kind": "gguf_quantizer_crc",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 399.0
+          },
+          {
+            "details": "Calibration DPI Top-128 + p_tail KLD",
+            "kind": "kld",
+            "passed": true,
+            "threshold": 1.0,
+            "value": 0.086972
+          }
+        ],
+        "size_ratio_vs_bf16": 0.3572,
+        "task_results": [
+          {
+            "baseline_acc": 0.746711,
+            "candidate_acc": 0.743969,
+            "floor": 0.9,
+            "informative": true,
+            "is_user_topic": false,
+            "lb_ratio": 0.985272,
+            "n_qual": 456,
+            "n_scoring": 1824,
+            "passed": true,
+            "ratio": 0.996329,
+            "small_slice_floor_used": false,
+            "task_id": "mmlu"
+          },
+          {
+            "baseline_acc": 0.59375,
+            "candidate_acc": 0.5625,
+            "floor": 0.9,
+            "informative": false,
+            "is_user_topic": false,
+            "lb_ratio": 0.75,
+            "n_qual": 8,
+            "n_scoring": 32,
+            "passed": true,
+            "ratio": 0.947368,
+            "small_slice_floor_used": false,
+            "task_id": "arc_challenge"
+          },
+          {
+            "baseline_acc": 0.625,
+            "candidate_acc": 0.65625,
+            "floor": 0.9,
+            "informative": true,
+            "is_user_topic": false,
+            "lb_ratio": 1.0,
+            "n_qual": 8,
+            "n_scoring": 32,
+            "passed": true,
+            "ratio": 1.05,
+            "small_slice_floor_used": false,
+            "task_id": "hellaswag"
+          }
+        ],
+        "variant_id": "Q5_K_M+imatrix",
+        "write_amplification": 1.0
+      }
+    ],
+    "elapsed_s": 1924.56,
+    "limit_per_task": 40,
+    "model_id": "Qwen/Qwen3-8B",
+    "num_layers": 36,
+    "param_count": 8190735360,
+    "peak_rss_bytes": 22114140160,
+    "peak_vram_bytes": 11639001088,
+    "shm_leaked_bytes": 0,
+    "source_bytes": 16381470720,
+    "status": "COMPLETE",
+    "time_estimate": {
+      "conditional_addons": {
+        "cached_baseline_delta_s": -1015.6,
+        "full_borderline_fallback_s": 1151.8,
+        "futility_block1_fail_s": 288.6
+      },
+      "decode_offload_warning": null,
+      "eval_pass_s": 1015.6,
+      "gsm8k_eval_s": 0.0,
+      "point_estimate_s": 4774.5,
+      "primary_high_s": 5108.7,
+      "primary_low_s": 4440.3,
+      "primary_window_width_s": 668.4,
+      "probe_calibrated": true,
+      "stage_breakdown_s": {
+        "baseline": 1015.6,
+        "profiler": 303.5,
+        "track:awq": 1309.0,
+        "track:fp8": 1053.3,
+        "track:gguf": 1093.1
+      }
+    },
+    "track_errors": {},
+    "v_use_bytes": 14025765684,
+    "vram_within_v_use": true
+  },
+  "engine_version": "0.1.5",
+  "generated_at": "2026-12-18T07:38:19.671851+00:00",
   "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
   "pareto_vs_ladder": [
     {
+      "empirical_rd_profiled": true,
       "gpu_hour_budget_ratio": 0.5,
       "label": "0.5B",
       "ladder_k_gate": 4,
       "ladder_variant": "Q4_K_M+imatrix",
-      "pareto_avg_bpw": 4.946,
+      "model_id": "Qwen/Qwen2.5-0.5B-Instruct",
+      "pareto_avg_bpw": 4.82,
       "pareto_k_gate": 2,
       "pareto_min_bpw": 4.5,
-      "pareto_variant": "pareto-mckp-4.95bpw",
+      "pareto_variant": "pareto-mckp-5.10bpw",
+      "rd_points_measured": 1296,
       "transform_kind": "smooth_scale"
     },
     {
+      "empirical_rd_profiled": false,
       "gpu_hour_budget_ratio": 0.5,
       "label": "1.5B",
       "ladder_k_gate": 4,
-      "ladder_variant": "Q4_K_M+imatrix",
-      "pareto_avg_bpw": 4.952,
+      "ladder_variant": "Q4_K_M",
+      "model_id": "architecture-ref-1.5B",
+      "pareto_avg_bpw": 5.099,
       "pareto_k_gate": 2,
       "pareto_min_bpw": 4.85,
-      "pareto_variant": "pareto-mckp-4.95bpw",
+      "pareto_variant": "pareto-mckp-5.10bpw",
+      "rd_points_measured": 0,
       "transform_kind": "smooth_scale"
     },
     {
+      "empirical_rd_profiled": false,
       "gpu_hour_budget_ratio": 0.5,
       "label": "3B",
       "ladder_k_gate": 4,
-      "ladder_variant": "Q4_K_M+imatrix",
-      "pareto_avg_bpw": 4.693,
+      "ladder_variant": "Q4_K_M",
+      "model_id": "architecture-ref-3B",
+      "pareto_avg_bpw": 4.849,
       "pareto_k_gate": 2,
       "pareto_min_bpw": 4.5,
-      "pareto_variant": "pareto-mckp-4.70bpw",
+      "pareto_variant": "pareto-mckp-4.85bpw",
+      "rd_points_measured": 0,
       "transform_kind": "smooth_scale"
     },
     {
+      "empirical_rd_profiled": true,
       "gpu_hour_budget_ratio": 0.5,
       "label": "8B",
       "ladder_k_gate": 4,
       "ladder_variant": "Q4_K_M+imatrix",
-      "pareto_avg_bpw": 4.672,
+      "model_id": "Qwen/Qwen3-8B",
+      "pareto_avg_bpw": 5.517,
       "pareto_k_gate": 2,
       "pareto_min_bpw": 4.5,
-      "pareto_variant": "pareto-mckp-4.70bpw",
+      "pareto_variant": "pareto-mckp-4.85bpw",
+      "rd_points_measured": 2376,
       "transform_kind": "smooth_scale"
     },
     {
+      "empirical_rd_profiled": true,
       "gpu_hour_budget_ratio": 0.5,
       "label": "13B",
       "ladder_k_gate": 4,
       "ladder_variant": "Q4_K_M+imatrix",
-      "pareto_avg_bpw": 4.699,
+      "model_id": "NousResearch/Llama-2-13b-chat-hf",
+      "pareto_avg_bpw": 5.581,
       "pareto_k_gate": 2,
       "pareto_min_bpw": 4.5,
       "pareto_variant": "pareto-mckp-4.70bpw",
+      "rd_points_measured": 2160,
       "transform_kind": "smooth_scale"
     },
     {
+      "empirical_rd_profiled": false,
       "gpu_hour_budget_ratio": 0.5,
       "label": "14B",
       "ladder_k_gate": 4,
-      "ladder_variant": "Q4_K_M+imatrix",
-      "pareto_avg_bpw": 4.717,
+      "ladder_variant": "Q4_K_M",
+      "model_id": "architecture-ref-14B",
+      "pareto_avg_bpw": 4.846,
       "pareto_k_gate": 2,
       "pareto_min_bpw": 4.5,
-      "pareto_variant": "pareto-mckp-4.70bpw",
+      "pareto_variant": "pareto-mckp-4.85bpw",
+      "rd_points_measured": 0,
       "transform_kind": "smooth_scale"
     },
     {
+      "empirical_rd_profiled": false,
       "gpu_hour_budget_ratio": 0.5,
       "label": "32B",
       "ladder_k_gate": 4,
-      "ladder_variant": "Q4_K_M+imatrix",
-      "pareto_avg_bpw": 4.695,
+      "ladder_variant": "Q4_K_M",
+      "model_id": "architecture-ref-32B",
+      "pareto_avg_bpw": 4.849,
       "pareto_k_gate": 2,
       "pareto_min_bpw": 4.5,
-      "pareto_variant": "pareto-mckp-4.70bpw",
+      "pareto_variant": "pareto-mckp-4.85bpw",
+      "rd_points_measured": 0,
       "transform_kind": "smooth_scale"
     }
   ],
+  "runtime_stack": {
+    "compressed_tensors_vllm": "0.17.0",
+    "container": "quantlab-worker-vllm:dev (C4b)",
+    "llama_cpp": "in-tree quantlab-gguf-streamer + llama-perplexity + llama-bench",
+    "torch": "2.14.1+cu130",
+    "vllm": "0.34.0 (/opt/venv-vllm)"
+  },
   "scale_matrix": [
     {
       "awq_peak_ram_gib": 3.66,
-      "checkpoint_gib": 0.93,
-      "core_v2_point_min": 4.0,
+      "checkpoint_gib": 0.92,
+      "core_v2_point_min": 4.4,
       "core_v2_window_width_min": 0.6,
       "label": "0.5B",
-      "local_export_gib": 1.06,
+      "local_export_gib": 1.04,
       "local_offload_fraction": 0.0,
       "local_scratch_gib": 0.23,
       "local_verdict": "green",
-      "param_count": 500000000,
-      "probe_b_h2d_gbps": 18.93,
-      "probe_f_eff_tflops": 83.67,
+      "measured_checkpoint": true,
+      "model_id": "Qwen/Qwen2.5-0.5B-Instruct",
+      "param_count": 494032768,
+      "probe_b_h2d_gbps": 23.66,
+      "probe_b_vram_gbps": 673.9,
+      "probe_f_eff_tflops": 84.15,
       "server_g4_verdict": "green"
     },
     {
       "awq_peak_ram_gib": 4.16,
       "checkpoint_gib": 2.87,
-      "core_v2_point_min": 8.5,
-      "core_v2_window_width_min": 1.2,
+      "core_v2_point_min": 25.4,
+      "core_v2_window_width_min": 3.6,
       "label": "1.5B",
       "local_export_gib": 3.26,
       "local_offload_fraction": 0.0,
       "local_scratch_gib": 0.23,
       "local_verdict": "green",
+      "measured_checkpoint": false,
+      "model_id": "architecture-ref-1.5B",
       "param_count": 1540000000,
-      "probe_b_h2d_gbps": 22.85,
-      "probe_f_eff_tflops": 86.69,
+      "probe_b_h2d_gbps": 22.24,
+      "probe_b_vram_gbps": 734.8,
+      "probe_f_eff_tflops": 16.93,
       "server_g4_verdict": "green"
     },
     {
       "awq_peak_ram_gib": 4.79,
       "checkpoint_gib": 5.76,
-      "core_v2_point_min": 16.2,
-      "core_v2_window_width_min": 2.3,
+      "core_v2_point_min": 15.4,
+      "core_v2_window_width_min": 2.2,
       "label": "3B",
       "local_export_gib": 6.53,
       "local_offload_fraction": 0.0,
       "local_scratch_gib": 0.23,
       "local_verdict": "green",
+      "measured_checkpoint": false,
+      "model_id": "architecture-ref-3B",
       "param_count": 3090000000,
-      "probe_b_h2d_gbps": 22.69,
-      "probe_f_eff_tflops": 84.2,
+      "probe_b_h2d_gbps": 22.48,
+      "probe_b_vram_gbps": 744.8,
+      "probe_f_eff_tflops": 91.39,
       "server_g4_verdict": "green"
     },
     {
-      "awq_peak_ram_gib": 13.48,
-      "checkpoint_gib": 14.96,
-      "core_v2_point_min": 78.0,
-      "core_v2_window_width_min": 10.9,
+      "awq_peak_ram_gib": 14.63,
+      "checkpoint_gib": 15.26,
+      "core_v2_point_min": 79.6,
+      "core_v2_window_width_min": 11.1,
       "label": "8B",
-      "local_export_gib": 16.98,
-      "local_offload_fraction": 0.4324,
+      "local_export_gib": 17.32,
+      "local_offload_fraction": 0.4722,
       "local_scratch_gib": 0.23,
-      "local_verdict": "green",
-      "param_count": 8030000000,
-      "probe_b_h2d_gbps": 20.45,
-      "probe_f_eff_tflops": 88.54,
+      "local_verdict": "yellow",
+      "measured_checkpoint": true,
+      "model_id": "Qwen/Qwen3-8B",
+      "param_count": 8190735360,
+      "probe_b_h2d_gbps": 20.29,
+      "probe_b_vram_gbps": 737.2,
+      "probe_f_eff_tflops": 94.06,
       "server_g4_verdict": "green"
     },
     {
       "awq_peak_ram_gib": 17.59,
       "checkpoint_gib": 24.24,
-      "core_v2_point_min": 149.9,
-      "core_v2_window_width_min": 21.0,
+      "core_v2_point_min": 152.1,
+      "core_v2_window_width_min": 21.3,
       "label": "13B",
       "local_export_gib": 27.52,
-      "local_offload_fraction": 0.5763,
+      "local_offload_fraction": 0.5764,
       "local_scratch_gib": 0.23,
       "local_verdict": "yellow",
-      "param_count": 13015000000,
-      "probe_b_h2d_gbps": 20.65,
-      "probe_f_eff_tflops": 89.58,
+      "measured_checkpoint": true,
+      "model_id": "NousResearch/Llama-2-13b-chat-hf",
+      "param_count": 13015866880,
+      "probe_b_h2d_gbps": 19.61,
+      "probe_b_vram_gbps": 745.8,
+      "probe_f_eff_tflops": 94.11,
       "server_g4_verdict": "green"
     },
     {
       "awq_peak_ram_gib": 23.76,
       "checkpoint_gib": 27.51,
-      "core_v2_point_min": 186.8,
+      "core_v2_point_min": 187.1,
       "core_v2_window_width_min": 26.2,
       "label": "14B",
       "local_export_gib": 31.23,
       "local_offload_fraction": 0.7074,
       "local_scratch_gib": 0.23,
-      "local_verdict": "yellow",
+      "local_verdict": "red",
+      "measured_checkpoint": false,
+      "model_id": "architecture-ref-14B",
       "param_count": 14770000000,
-      "probe_b_h2d_gbps": 20.81,
-      "probe_f_eff_tflops": 88.05,
+      "probe_b_h2d_gbps": 20.17,
+      "probe_b_vram_gbps": 742.7,
+      "probe_f_eff_tflops": 94.43,
       "server_g4_verdict": "green"
     },
     {
       "awq_peak_ram_gib": 61.56,
       "checkpoint_gib": 61.02,
-      "core_v2_point_min": 466.8,
+      "core_v2_point_min": 484.2,
       "core_v2_window_width_min": 30.0,
       "label": "32B",
       "local_export_gib": 69.27,
       "local_offload_fraction": 0.8681,
       "local_scratch_gib": 0.23,
       "local_verdict": "red",
+      "measured_checkpoint": false,
+      "model_id": "architecture-ref-32B",
       "param_count": 32760000000,
-      "probe_b_h2d_gbps": 21.45,
-      "probe_f_eff_tflops": 88.47,
+      "probe_b_h2d_gbps": 19.81,
+      "probe_b_vram_gbps": 735.1,
+      "probe_f_eff_tflops": 94.8,
       "server_g4_verdict": "green"
     }
   ],

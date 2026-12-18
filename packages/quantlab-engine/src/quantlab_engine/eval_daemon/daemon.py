@@ -597,6 +597,7 @@ class PersistentEvalDaemon(EvalPort):
         tasks: Sequence[str],
         *,
         limit: int | None = None,
+        doc_ids_by_task: dict[str, set[int]] | None = None,
     ) -> dict[str, list[PerItemOutcome]]:
         """Evaluate an already-persisted artifact directory via REPRODUCE/eval-candidate path."""
         import torch
@@ -617,10 +618,29 @@ class PersistentEvalDaemon(EvalPort):
             layer_device_map=plan.layer_device_map,
         )
         eff_dev = plan.device if torch.cuda.is_available() else "cpu"
+        samples_by_task = (
+            {
+                t: sorted(int(d) for d in doc_ids_by_task[t])
+                for t in tasks
+                if doc_ids_by_task and t in doc_ids_by_task and doc_ids_by_task[t]
+            }
+            if doc_ids_by_task
+            else None
+        )
         try:
-            return self._run_lm_eval_on_model(
-                model, model_dir, tasks, limit=limit, target_device=eff_dev
+            res = self._run_lm_eval_on_model(
+                model,
+                model_dir,
+                tasks,
+                limit=None if samples_by_task else limit,
+                samples_by_task=samples_by_task or None,
+                target_device=eff_dev,
             )
+            if doc_ids_by_task:
+                for k, v in list(res.items()):
+                    if k in doc_ids_by_task:
+                        res[k] = [it for it in v if it.doc_id in doc_ids_by_task[k]]
+            return res
         finally:
             self.shm_stage.evict_all()
             m_ref = model
@@ -643,11 +663,12 @@ class PersistentEvalDaemon(EvalPort):
         if codec is not None and candidate is not None:
             raw = self.evaluate_artifact_dir(
                 Path(model_source),
-                candidate if isinstance(candidate, Path) else Path(model_source),
+                candidate,
                 codec,
                 topo,
                 tasks,
                 limit=limit,
+                doc_ids_by_task=doc_ids_by_task,
             ) if isinstance(candidate, Path) else self.evaluate_candidate(
                 codec, candidate, topo, tasks, {}, limit=limit, doc_ids_by_task=doc_ids_by_task
             )[0]

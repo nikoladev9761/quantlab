@@ -65,8 +65,26 @@ jobs:
           context: .
           file: docker/worker.Dockerfile
           push: ${{ steps.meta.outputs.should_push == 'true' }}
+          load: ${{ steps.meta.outputs.should_push != 'true' }}
           tags: |
             ${{ env.IMAGE_PREFIX }}/quantlab-worker:${{ steps.meta.outputs.tag }}
             ${{ env.IMAGE_PREFIX }}/quantlab-worker:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build quantlab-worker-vllm (C4b)
+        id: worker_vllm
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/worker-vllm.Dockerfile
+          push: ${{ steps.meta.outputs.should_push == 'true' }}
+          build-args: |
+            WORKER_BASE_IMAGE=${{ steps.meta.outputs.should_push == 'true' && format('{0}/quantlab-worker@{1}', env.IMAGE_PREFIX, steps.worker.outputs.digest) || format('{0}/quantlab-worker:{1}', env.IMAGE_PREFIX, steps.meta.outputs.tag) }}
+          build-contexts: |
+            ${{ steps.meta.outputs.should_push != 'true' && format('{0}/quantlab-worker:{1}=docker-daemon://{0}/quantlab-worker:{1}', env.IMAGE_PREFIX, steps.meta.outputs.tag) || '' }}
+          tags: |
+            ${{ env.IMAGE_PREFIX }}/quantlab-worker-vllm:${{ steps.meta.outputs.tag }}
+            ${{ env.IMAGE_PREFIX }}/quantlab-worker-vllm:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max

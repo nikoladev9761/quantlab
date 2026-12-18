@@ -244,13 +244,133 @@ class AWQCodec(QuantCodec):
         assets: SharedModelAssets,
         ctx: StageContext,
     ) -> list[ScreenMeasurement]:
+        import json
+        import re
+
+        import numpy as np
+
+        hex64_re = re.compile(r"^[0-9a-f]{64}$")
+        screen_passed = False
+        screen_val = 0.0
+        screen_details = ""
+
+        if isinstance(candidate, (ShmBufferHandle, Path)):
+            src_dir = candidate.shm_dir if isinstance(candidate, ShmBufferHandle) else candidate
+            from quantlab_core.inspect.safetensors_header import (
+                list_safetensors_shards,
+                read_single_safetensors_header,
+            )
+
+            try:
+                shards = list_safetensors_shards(src_dir)
+                all_headers: dict[str, dict[str, object]] = {}
+                for sh in shards:
+                    all_headers.update(read_single_safetensors_header(sh))
+
+                packed_keys = [k for k in all_headers if k.endswith(".weight_packed")]
+                missing_comp: list[str] = []
+                bad_ignored: list[str] = []
+                for pk in packed_keys:
+                    base = pk[: -len(".weight_packed")]
+                    if f"{base}.weight_scale" not in all_headers:
+                        missing_comp.append(f"{base}.weight_scale")
+                    if f"{base}.weight_shape" not in all_headers:
+                        missing_comp.append(f"{base}.weight_shape")
+                    if not is_awq_quantizable_tensor(f"{base}.weight"):
+                        bad_ignored.append(pk)
+
+                cfg_path = src_dir / "config.json"
+                cfg_ok = True
+                if cfg_path.is_file():
+                    qcfg = json.loads(cfg_path.read_text(encoding="utf-8")).get(
+                        "quantization_config", {}
+                    )
+                    cfg_ok = (
+                        qcfg.get("quant_method") == "compressed-tensors"
+                        and qcfg.get("format") == "pack-quantized"
+                    )
+
+                # Verify weight_scale tensors are finite & strictly positive (scales are tiny)
+                scales_ok = True
+                from safetensors import safe_open
+
+                for sh in shards:
+                    with safe_open(str(sh), framework="pt", device="cpu") as sf:
+                        for key in list(sf.keys()):
+                            if key.endswith(".weight_scale"):
+                                sc = sf.get_tensor(key).float()
+                                if not bool(
+                                    (sc.isfinite().all() and (sc > 0).all()).item()
+                                ):
+                                    scales_ok = False
+                                    break
+                    if not scales_ok:
+                        break
+
+                sha_ok = True
+                if isinstance(candidate, ShmBufferHandle):
+                    sha_ok = bool(candidate.file_sha256) and all(
+                        (src_dir / rel).is_file() for rel in candidate.file_sha256
+                    )
+
+                screen_val = float(len(packed_keys))
+                screen_passed = (
+                    len(packed_keys) > 0
+                    and not missing_comp
+                    and not bad_ignored
+                    and cfg_ok
+                    and scales_ok
+                    and sha_ok
+                )
+                screen_details = (
+                    f"packed={len(packed_keys)}, missing_companions={len(missing_comp)}, "
+                    f"bad_ignored={len(bad_ignored)}, cfg_ok={cfg_ok}, scales_ok={scales_ok}, sha_ok={sha_ok}"
+                )
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+                screen_passed = False
+                screen_val = 0.0
+                screen_details = f"AWQ header/scale inspection failed: {exc}"
+        else:
+            learned = _AWQ_PARAM_CACHE.get(candidate.cached_quant_params_ref or "", {})
+            digests = candidate.per_tensor_compressed_sha256
+            bad_params = 0
+            missing_digests = 0
+            for tname, params in learned.items():
+                awq_s = np.asarray(params.awq_scale, dtype=np.float32)
+                w_s = np.asarray(params.weight_scale, dtype=np.float32)
+                if (
+                    not np.all(np.isfinite(awq_s))
+                    or not np.all(awq_s > 0.0)
+                    or not np.all(np.isfinite(w_s))
+                    or not np.all(w_s > 0.0)
+                    or (params.bits < 4 and not ctx.test_mode)
+                ):
+                    bad_params += 1
+                base = tname.removesuffix(".weight")
+                for req_k in (f"{base}.weight_packed", f"{base}.weight_scale"):
+                    dval = digests.get(req_k, "")
+                    if not isinstance(dval, str) or not hex64_re.match(dval):
+                        missing_digests += 1
+
+            screen_val = float(len(learned))
+            screen_passed = (
+                len(learned) > 0
+                and bad_params == 0
+                and missing_digests == 0
+                and len(digests) > 0
+            )
+            screen_details = (
+                f"digest_handle learned={len(learned)}, bad_params={bad_params}, "
+                f"missing_or_invalid_digests={missing_digests}"
+            )
+
         measurements = [
             ScreenMeasurement(
                 kind="awq_scale_search",
-                value=1.0,
+                value=screen_val,
                 threshold=1.0,
-                passed=True,
-                details="Layerwise coupled AWQ scale folding complete",
+                passed=screen_passed,
+                details=screen_details,
             )
         ]
         topo: ModelTopology | None = ctx.metadata.get("topology")
@@ -457,17 +577,24 @@ class AWQCodec(QuantCodec):
                 details="Zero AWQ WNA16 compressed-tensors keys found",
             )
 
-        from quantlab_engine.eval_daemon.runtime_vllm import verify_artifact_with_vllm
-
-        vllm_res = verify_artifact_with_vllm(candidate_dir)
-        if vllm_res is not None:
-            return vllm_res
-
         topo: ModelTopology | None = ctx.metadata.get("topology")
         if topo is None:
             from quantlab_core.inspect import inspect_model_dir
 
             topo = inspect_model_dir(candidate_dir)
+
+        from quantlab_engine.eval_daemon.runtime_vllm import verify_artifact_with_vllm
+
+        vllm_res = verify_artifact_with_vllm(
+            candidate_dir,
+            hw=hw,
+            topo=topo,
+            codec=self,
+            codec_id=self.codec_id,
+            data_dir=ctx.metadata.get("data_dir"),
+        )
+        if vllm_res is not None:
+            return vllm_res
 
         from quantlab_engine.eval_daemon.daemon import (
             _hydrate_clean_model,

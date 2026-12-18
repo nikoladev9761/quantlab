@@ -98,6 +98,7 @@ class VerdictPanel(QWidget):
     back_to_model_clicked = Signal()
     continue_clicked = Signal()
     switch_to_cloud_clicked = Signal()
+    run_live_probe_requested = Signal()
 
     def __init__(self, *, standalone_page: bool = True, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -195,9 +196,17 @@ class VerdictPanel(QWidget):
         window_row.addLayout(right_w)
         time_card.body_layout.addLayout(window_row)
 
+        probe_row = QHBoxLayout()
+        probe_row.setContentsMargins(0, 0, 0, 0)
+        probe_row.setSpacing(8)
         self.probe_label = QLabel("15s probe: pending")
         self.probe_label.setObjectName("smallMuted")
-        time_card.body_layout.addWidget(self.probe_label)
+        self.live_probe_btn = make_button("Run 15s Live Probe", small=True)
+        self.live_probe_btn.setEnabled(False)
+        self.live_probe_btn.clicked.connect(self.run_live_probe_requested.emit)
+        probe_row.addWidget(self.probe_label, 1)
+        probe_row.addWidget(self.live_probe_btn)
+        time_card.body_layout.addLayout(probe_row)
 
         self.breakdown_card = _MiniListCard("Stage Breakdown")
         self.breakdown_card.set_rows([("Inspect a model to compute per-stage breakdown", "—", None)])
@@ -244,6 +253,12 @@ class VerdictPanel(QWidget):
             "scratch_disk": self.scratch_bar.bar,
             "export_disk": self.export_bar.bar,
         }
+
+    def set_probe_running(self, running: bool, message: str = "") -> None:
+        self.live_probe_btn.setEnabled(not running and self._verdict is not None)
+        self.live_probe_btn.setText("Probing (~15s)…" if running else "Run 15s Live Probe")
+        if message:
+            self.probe_label.setText(message)
 
     def set_cloud_enabled(self, enabled: bool) -> None:
         self._cloud_enabled = bool(enabled)
@@ -345,6 +360,7 @@ class VerdictPanel(QWidget):
 
         # Time estimate
         te = verdict.time_estimate
+        self.live_probe_btn.setEnabled(sev != VerdictSeverity.RED)
         if sev == VerdictSeverity.RED:
             self.window_val.setText("Blocked Locally")
             self.window_val.setProperty("tone", "red")

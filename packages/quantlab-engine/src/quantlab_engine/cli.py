@@ -43,6 +43,14 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("--limit", type=int, default=None, help="Optional per-task item cap (testing only)")
     run_p.add_argument("--resume", action="store_true", help="Purge unsealed .staging-* and resume completed tracks")
     run_p.add_argument("--probe", action="store_true", help="Run 15s live geometry probe before planning")
+    run_p.add_argument(
+        "--solver",
+        choices=("auto", "ladder", "cloud_brain"),
+        default="auto",
+        help="Optimization solver mode (auto enables CloudBrainSolverProxy when API key+URL are set)",
+    )
+    run_p.add_argument("--api-url", default=None, help="Optional Cloud-Brain API base URL")
+    run_p.add_argument("--api-key", default=None, help="Optional Cloud-Brain API Bearer key")
 
     probe_p = sub.add_parser("probe", help="Run 15-second live model-geometry hardware probe")
     probe_p.add_argument("--model", type=Path, required=True, help="Path to local HF model directory")
@@ -61,6 +69,8 @@ def main(argv: list[str] | None = None) -> int:
     serve_p.add_argument("--export-root", type=Path, default=Path("/export"), help="Export root directory")
     serve_p.add_argument("--scratch-root", type=Path, default=Path("/data"), help="Scratch /data root directory")
     serve_p.add_argument("--host-status-interval", type=float, default=30.0, help="Periodic host_status interval (s)")
+    serve_p.add_argument("--api-url", default=None, help="Optional Cloud-Brain API base URL")
+    serve_p.add_argument("--api-key", default=None, help="Optional Cloud-Brain API Bearer key")
 
     exam_p = sub.add_parser("exam", help="Run unified pre- or post-optimization Topic Exam")
     exam_p.add_argument("--model", type=Path, required=True, help="Path to source HF model directory")
@@ -114,13 +124,28 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "run":
+        import os
+
         from quantlab_core.ir import GatePolicy, JobSpec
 
         from quantlab_engine.scheduler import PipelineRunner
+        from quantlab_engine.solvers import CloudBrainSolverProxy, WeightedLadderSolver
 
         topics = tuple(t.strip() for t in args.topics.split(",") if t.strip())
         codecs = tuple(c.strip() for c in args.codecs.split(",") if c.strip())
-        runner = PipelineRunner(export_root=args.out, scratch_root=args.scratch)
+        api_url = (args.api_url or os.environ.get("QUANTLAB_API_URL", "")).strip()
+        api_key = (args.api_key or os.environ.get("QUANTLAB_API_KEY", "")).strip()
+        solver = WeightedLadderSolver()
+        if args.solver == "cloud_brain" or (args.solver == "auto" and api_url and api_key):
+            if not api_url or not api_key:
+                raise SystemExit("--solver cloud_brain requires --api-url/--api-key (or QUANTLAB_API_URL/QUANTLAB_API_KEY)")
+            solver = CloudBrainSolverProxy(
+                api_base_url=api_url,
+                api_key=api_key,
+                fallback_solver=solver,
+                client_version=__version__,
+            )
+        runner = PipelineRunner(export_root=args.out, scratch_root=args.scratch, solver=solver)
         job = JobSpec(
             job_id=args.job_id,
             model_source=str(args.model),
@@ -203,6 +228,8 @@ def main(argv: list[str] | None = None) -> int:
             export_root=args.export_root,
             scratch_root=args.scratch_root,
             host_status_interval_s=args.host_status_interval,
+            api_base_url=args.api_url,
+            api_key=args.api_key,
         )
 
     if args.command == "exam":

@@ -109,15 +109,29 @@ def verify_downloaded_sha256(file_path: Path, expected_sha256: str) -> bool:
     return hasher.hexdigest().lower() == expected_sha256.lower()
 
 
+def current_platform_id() -> str:
+    """Return canonical release platform identifier ('windows-x64' or 'linux-x64')."""
+    if os.name == "nt" or sys.platform.startswith("win"):
+        return "windows-x64"
+    return "linux-x64"
+
+
 def fetch_latest_manifest(
     api_base_url: str,
     api_key: str,
     *,
     timeout_s: float = 10.0,
+    platform: str | None = None,
 ) -> ReleaseManifest:
     """Query GET /v1/updates/latest requiring active Bearer API key (401 if revoked)."""
     url = api_base_url.rstrip("/") + "/v1/updates/latest"
-    resp = httpx.get(url, headers={"Authorization": f"Bearer {api_key}"}, timeout=timeout_s)
+    if platform:
+        url = f"{url}?platform={platform}"
+    resp = httpx.get(
+        url,
+        headers={"Authorization": f"Bearer {api_key}"},
+        timeout=timeout_s,
+    )
     resp.raise_for_status()
     raw: dict[str, Any] = resp.json()
     return ReleaseManifest(
@@ -137,13 +151,17 @@ def check_for_update(
     current_version: str,
     pubkey_hex: str | None = None,
     timeout_s: float = 8.0,
+    platform: str | None = None,
 ) -> UpdateCheckResult:
     """Perform key-gated release check with Ed25519 signature and anti-downgrade verification."""
     if not api_key or not api_key.strip():
         return UpdateCheckResult(status="no_key", detail="No API key configured.")
 
+    eff_plat = platform if platform is not None else current_platform_id()
     try:
-        manifest = fetch_latest_manifest(api_base_url, api_key.strip(), timeout_s=timeout_s)
+        manifest = fetch_latest_manifest(
+            api_base_url, api_key.strip(), timeout_s=timeout_s, platform=eff_plat
+        )
     except httpx.HTTPStatusError as exc:
         code = exc.response.status_code
         if code in (401, 403, 426):
@@ -201,6 +219,7 @@ def download_verified_update(
     pubkey_hex: str | None = None,
     timeout_s: float = 120.0,
     progress_cb: Callable[[int, int], None] | None = None,
+    platform: str | None = None,
 ) -> Path:
     """Download metered update from quantlab-dl and enforce Ed25519 + SHA-256 + anti-downgrade."""
     if not api_key or not api_key.strip():
@@ -218,12 +237,18 @@ def download_verified_update(
     part_path = dest_dir / f"{safe_name}.part"
     final_path = dest_dir / safe_name
     url = f"{dl_base_url.rstrip('/')}/v1/updates/{manifest.version}/download"
+    eff_plat = platform if platform is not None else current_platform_id()
+    params = {"platform": eff_plat} if eff_plat else None
 
     try:
         downloaded = 0
         total_expected = max(0, int(manifest.asset_bytes))
         with httpx.stream(
-            "GET", url, headers={"Authorization": f"Bearer {api_key}"}, timeout=timeout_s
+            "GET",
+            url,
+            headers={"Authorization": f"Bearer {api_key}"},
+            params=params,
+            timeout=timeout_s,
         ) as resp:
             resp.raise_for_status()
             if total_expected == 0:

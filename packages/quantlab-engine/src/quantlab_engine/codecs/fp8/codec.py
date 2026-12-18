@@ -238,13 +238,104 @@ class FP8Codec(QuantCodec):
         assets: SharedModelAssets,
         ctx: StageContext,
     ) -> list[ScreenMeasurement]:
+        import json
+        import re
+
+        hex64_re = re.compile(r"^[0-9a-f]{64}$")
+        screen_passed = False
+        screen_val = 0.0
+        screen_details = ""
+
+        if isinstance(candidate, (ShmBufferHandle, Path)):
+            src_dir = candidate.shm_dir if isinstance(candidate, ShmBufferHandle) else candidate
+            from quantlab_core.inspect.safetensors_header import (
+                list_safetensors_shards,
+                read_single_safetensors_header,
+            )
+
+            try:
+                shards = list_safetensors_shards(src_dir)
+                all_headers: dict[str, dict[str, object]] = {}
+                for sh in shards:
+                    all_headers.update(read_single_safetensors_header(sh))
+
+                f8_weights = [
+                    k
+                    for k, meta in all_headers.items()
+                    if str(meta.get("dtype", "")) == "F8_E4M3" and k.endswith(".weight")
+                ]
+                missing_scales: list[str] = []
+                bad_ignored: list[str] = []
+                for wk in f8_weights:
+                    base = wk[: -len(".weight")]
+                    if f"{base}.weight_scale" not in all_headers:
+                        missing_scales.append(f"{base}.weight_scale")
+                    if not is_fp8_quantizable_tensor(wk):
+                        bad_ignored.append(wk)
+
+                cfg_path = src_dir / "config.json"
+                cfg_ok = True
+                if cfg_path.is_file():
+                    qcfg = json.loads(cfg_path.read_text(encoding="utf-8")).get(
+                        "quantization_config", {}
+                    )
+                    cfg_ok = (
+                        qcfg.get("quant_method") == "compressed-tensors"
+                        and qcfg.get("format") == "float-quantized"
+                    )
+
+                sha_ok = True
+                if isinstance(candidate, ShmBufferHandle):
+                    sha_ok = bool(candidate.file_sha256) and all(
+                        (src_dir / rel).is_file() for rel in candidate.file_sha256
+                    )
+
+                screen_val = float(len(f8_weights))
+                screen_passed = (
+                    len(f8_weights) > 0
+                    and not missing_scales
+                    and not bad_ignored
+                    and cfg_ok
+                    and sha_ok
+                )
+                screen_details = (
+                    f"f8_e4m3_weights={len(f8_weights)}, missing_scales={len(missing_scales)}, "
+                    f"bad_ignored={len(bad_ignored)}, cfg_ok={cfg_ok}, sha_ok={sha_ok}"
+                )
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                screen_passed = False
+                screen_val = 0.0
+                screen_details = f"FP8 safetensors header inspection failed: {exc}"
+        else:
+            digests = candidate.per_tensor_compressed_sha256
+            invalid_digests = sum(
+                1 for v in digests.values() if not isinstance(v, str) or not hex64_re.match(v)
+            )
+            scale_keys = [k for k in digests if k.endswith(".weight_scale")]
+            paired = 0
+            bad_ignored = 0
+            for sk in scale_keys:
+                wk = f"{sk[: -len('.weight_scale')]}.weight"
+                if wk in digests:
+                    paired += 1
+                if not is_fp8_quantizable_tensor(wk):
+                    bad_ignored += 1
+            screen_val = float(paired)
+            screen_passed = (
+                paired > 0 and invalid_digests == 0 and bad_ignored == 0 and len(digests) > 0
+            )
+            screen_details = (
+                f"digest_handle paired_fp8={paired}, invalid_digests={invalid_digests}, "
+                f"bad_ignored={bad_ignored}"
+            )
+
         measurements = [
             ScreenMeasurement(
                 kind="fp8_header_dtype",
-                value=1.0,
+                value=screen_val,
                 threshold=1.0,
-                passed=True,
-                details="FP8_DYNAMIC E4M3 weight & ignored layer check passed",
+                passed=screen_passed,
+                details=screen_details,
             )
         ]
         topo: ModelTopology | None = ctx.metadata.get("topology")
@@ -423,17 +514,24 @@ class FP8Codec(QuantCodec):
         if f8_count == 0:
             return RuntimeCheckResult(False, "fp8_tensor_count", 0.0, 1.0, "Zero E4M3 weights found")
 
-        from quantlab_engine.eval_daemon.runtime_vllm import verify_artifact_with_vllm
-
-        vllm_res = verify_artifact_with_vllm(candidate_dir)
-        if vllm_res is not None:
-            return vllm_res
-
         topo: ModelTopology | None = ctx.metadata.get("topology")
         if topo is None:
             from quantlab_core.inspect import inspect_model_dir
 
             topo = inspect_model_dir(candidate_dir)
+
+        from quantlab_engine.eval_daemon.runtime_vllm import verify_artifact_with_vllm
+
+        vllm_res = verify_artifact_with_vllm(
+            candidate_dir,
+            hw=hw,
+            topo=topo,
+            codec=self,
+            codec_id=self.codec_id,
+            data_dir=ctx.metadata.get("data_dir"),
+        )
+        if vllm_res is not None:
+            return vllm_res
 
         from quantlab_engine.eval_daemon.daemon import (
             _hydrate_clean_model,

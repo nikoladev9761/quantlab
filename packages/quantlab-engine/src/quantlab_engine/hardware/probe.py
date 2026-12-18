@@ -124,6 +124,11 @@ def check_sysmem_fallback(timeout_s: int = 30) -> CheckResult:
         "except torch.cuda.OutOfMemoryError:\n"
         "    print('SYSMEM_FALLBACK_DISABLED')\n"
         "    sys.exit(0)\n"
+        "except RuntimeError as exc:\n"
+        "    if 'out of memory' in str(exc).lower():\n"
+        "        print('SYSMEM_FALLBACK_DISABLED')\n"
+        "        sys.exit(0)\n"
+        "    raise\n"
     )
     proc = subprocess.run(
         [sys.executable, "-c", script],

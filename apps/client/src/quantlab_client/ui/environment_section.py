@@ -9,10 +9,12 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QFileDialog,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QVBoxLayout,
     QWidget,
 )
@@ -22,13 +24,17 @@ from quantlab_core.requirements import (
 )
 
 from quantlab_client.services.docker_env import (
-    DEFAULT_GPUCHECK_IMAGE,
     WslConfigCheck,
     apply_wslconfig,
     check_docker_available,
     check_image_present,
     check_wslconfig,
+    default_gpucheck_image,
     default_worker_image,
+    pull_worker_image,
+    run_gpucheck,
+    run_worker_doctor,
+    run_wsl_shutdown,
 )
 from quantlab_client.services.host_probe import HostProbeReport, probe_host_hardware
 from quantlab_client.ui.components import (
@@ -58,6 +64,7 @@ class EnvironmentPanel(QWidget):
     probe_completed = Signal(object)  # HostProbeReport
 
     _probe_ready = Signal(object, object, bool, str, bool)
+    _action_done = Signal(str, bool, str)  # action_kind, ok, detail
 
     def __init__(
         self,
@@ -109,6 +116,29 @@ class EnvironmentPanel(QWidget):
             key_width=130,
         )
         self.gpu_card.body_layout.addWidget(self.gpu_kv)
+
+        # Container setup & readiness actions (§8 First-Run Wizard)
+        docker_actions_row = QHBoxLayout()
+        docker_actions_row.setContentsMargins(0, 4, 0, 0)
+        docker_actions_row.setSpacing(6)
+        self.pull_image_btn = make_button("Pull Worker Image", small=True)
+        self.pull_image_btn.clicked.connect(self._on_pull_worker_image)
+        self.gpucheck_btn = make_button("Run GPU Check", small=True)
+        self.gpucheck_btn.clicked.connect(self._on_run_gpucheck)
+        self.doctor_btn = make_button("Run Doctor (--gpu)", small=True)
+        self.doctor_btn.clicked.connect(self._on_run_doctor)
+        docker_actions_row.addWidget(self.pull_image_btn)
+        docker_actions_row.addWidget(self.gpucheck_btn)
+        docker_actions_row.addWidget(self.doctor_btn)
+        docker_actions_row.addStretch()
+        self.gpu_card.body_layout.addLayout(docker_actions_row)
+
+        self.docker_action_status = QLabel("")
+        self.docker_action_status.setObjectName("smallMuted")
+        self.docker_action_status.setWordWrap(True)
+        self.docker_action_status.setVisible(False)
+        self.gpu_card.body_layout.addWidget(self.docker_action_status)
+
         cards_row.addWidget(self.gpu_card, 1)
 
         self.storage_badge = make_badge("NVMe SSD", "green")
@@ -199,6 +229,69 @@ class EnvironmentPanel(QWidget):
         root.addStretch()
 
         self._probe_ready.connect(self._apply_probe_result)
+        self._action_done.connect(self._on_docker_action_done)
+
+    def _set_docker_actions_enabled(self, enabled: bool) -> None:
+        self.pull_image_btn.setEnabled(enabled)
+        self.gpucheck_btn.setEnabled(enabled)
+        self.doctor_btn.setEnabled(enabled)
+
+    def _run_docker_action_async(self, kind: str, status_msg: str, fn: object) -> None:
+        self._set_docker_actions_enabled(False)
+        self.docker_action_status.setText(status_msg)
+        self.docker_action_status.setVisible(True)
+
+        def _bg() -> None:
+            ok, detail = fn()  # type: ignore[operator]
+            self._action_done.emit(kind, bool(ok), str(detail))
+
+        threading.Thread(target=_bg, daemon=True, name=f"ql-env-{kind}").start()
+
+    def _on_pull_worker_image(self) -> None:
+        img = default_worker_image()
+        self._run_docker_action_async(
+            "pull",
+            f"Pulling {img}…",
+            lambda: pull_worker_image(img),
+        )
+
+    def _on_run_gpucheck(self) -> None:
+        img = default_gpucheck_image()
+        self._run_docker_action_async(
+            "gpucheck",
+            f"Running GPU check ({img})…",
+            lambda: run_gpucheck(img),
+        )
+
+    def _on_run_doctor(self) -> None:
+        img = default_worker_image()
+        self._run_docker_action_async(
+            "doctor",
+            f"Running worker doctor --gpu ({img})…",
+            lambda: run_worker_doctor(img),
+        )
+
+    def _on_docker_action_done(self, kind: str, ok: bool, detail: str) -> None:
+        self._set_docker_actions_enabled(True)
+        label_map = {
+            "pull": "Worker image pull",
+            "gpucheck": "GPU check",
+            "doctor": "Worker doctor (--gpu)",
+        }
+        prefix = label_map.get(kind, kind)
+        short = detail.strip().splitlines()[-1][:180] if detail.strip() else ""
+        if ok:
+            self.docker_action_status.setText(f"✓ {prefix} passed{(': ' + short) if short else ''}")
+        else:
+            self.docker_action_status.setText(f"✗ {prefix} failed: {short or 'see Docker logs'}")
+        self.docker_action_status.setVisible(True)
+        if ok and kind == "pull":
+            self.run_probe_async()
+
+    def set_cache_dir(self, path_str: str) -> None:
+        if path_str:
+            self._cache_dir = Path(path_str)
+            self._update_path_labels()
 
     def set_export_dir(self, path_str: str) -> None:
         if path_str:
@@ -245,7 +338,7 @@ class EnvironmentPanel(QWidget):
             hw = rep.hardware
             wsl = check_wslconfig(hw.ram_total_bytes, hw.logical_cores)
             ok_docker, docker_ver = check_docker_available(timeout_s=4.0)
-            has_gpucheck = check_image_present(DEFAULT_GPUCHECK_IMAGE, timeout_s=3.0) if ok_docker else False
+            has_gpucheck = check_image_present(default_gpucheck_image(), timeout_s=3.0) if ok_docker else False
             self._probe_ready.emit(rep, wsl, ok_docker, docker_ver, has_gpucheck)
 
         threading.Thread(target=_bg, daemon=True, name="ql-env-probe").start()
@@ -366,7 +459,26 @@ class EnvironmentPanel(QWidget):
         if self._last_report is None:
             return
         hw = self._last_report.hardware
-        apply_wslconfig(hw.ram_total_bytes, hw.logical_cores)
+        cfg_path = apply_wslconfig(hw.ram_total_bytes, hw.logical_cores)
+        self.docker_action_status.setText(
+            f"Updated {cfg_path}. Run `wsl --shutdown` (then restart Docker Desktop) to activate new WSL2 limits."
+        )
+        self.docker_action_status.setVisible(True)
+        if QApplication.instance() is not None and self.isVisible():
+            ans = QMessageBox.question(
+                self,
+                "Restart WSL2 to Apply .wslconfig?",
+                f"Updated {cfg_path} with adaptive Host_Reserve settings.\n\n"
+                "WSL2 requires `wsl --shutdown` to apply the new memory and CPU limits. "
+                "Run `wsl --shutdown` now?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                ok, msg = run_wsl_shutdown()
+                self.docker_action_status.setText(
+                    f"wsl --shutdown {'completed' if ok else 'failed'}: {msg}"
+                )
         self.run_probe_async()
 
     @property

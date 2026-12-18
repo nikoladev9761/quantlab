@@ -70,8 +70,8 @@ def quantize_tensor_fp8_dynamic(weight: Any, *, device: Any | None = None) -> tu
     scale = (amax / fp8_max).to(torch.float32)
     q = torch.clamp(w_f32 / scale, -fp8_max, fp8_max).to(f8_dtype)
     dequant = (q.float() * scale).to(torch.bfloat16)
-    s_out = scale.squeeze(-1) if scale.ndim >= 2 and scale.shape[-1] == 1 else scale
-    return q.cpu(), s_out.cpu(), dequant.cpu()
+    # compressed-tensors float-quantized (strategy='channel') requires 2D (out_features, 1) weight_scale
+    return q.cpu(), scale.cpu(), dequant.cpu()
 
 
 def build_fp8_quant_config(ignore: list[str]) -> dict[str, Any]:

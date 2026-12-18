@@ -115,10 +115,12 @@ class PrefixHFLM(HFLM):
                 continue
             stem_groups[tuple(ctx_enc)].append((idx, cont_enc))
 
-        # Fallback for empty context/continuation or > max_length truncation edge cases
+        # Fallback for empty context/continuation or > max_length truncation edge cases.
+        # Always force override_bs=1 because >max_length stems (e.g. 5-shot MMLU on Llama-2 4096)
+        # otherwise allocate O(B * H * L^2) eager attention + [B, L, V] logits and OOM on >=13B.
         if fallback_items:
             fb_reqs = [item[1] for item in fallback_items]
-            fb_res = super()._loglikelihood_tokens(fb_reqs, disable_tqdm=disable_tqdm, override_bs=override_bs)
+            fb_res = super()._loglikelihood_tokens(fb_reqs, disable_tqdm=disable_tqdm, override_bs=1)
             for (idx, _), res in zip(fallback_items, fb_res):
                 results[idx] = res
 
@@ -150,12 +152,22 @@ class PrefixHFLM(HFLM):
             key=lambda g: len(g[0]),
         )
 
+        n_heads = int(getattr(getattr(self.model, "config", None), "num_attention_heads", 32) or 32)
         idx = 0
         n_single = len(sorted_single)
         while idx < n_single:
-            # Deterministic length-aware cap avoids eager-attention O(L^2) spikes on rare >768-tok stems
+            # Deterministic length- & head-aware cap avoids eager-attention O(B*H*L^2) spikes
             peek_len = len(sorted_single[min(n_single - 1, idx + bs - 1)][0])
-            eff_bs = bs if peek_len <= 768 else (min(bs, 4) if peek_len <= 1280 else min(bs, 2))
+            if peek_len > 1536 and n_heads >= 32:
+                eff_bs = 1
+            elif peek_len > 1280:
+                eff_bs = min(bs, 2)
+            elif peek_len > 768:
+                eff_bs = min(bs, 4)
+            elif peek_len > 512 and n_heads >= 40:
+                eff_bs = min(bs, 8)
+            else:
+                eff_bs = bs
             batch_groups = sorted_single[idx : idx + eff_bs]
             idx += len(batch_groups)
             cur_b = len(batch_groups)

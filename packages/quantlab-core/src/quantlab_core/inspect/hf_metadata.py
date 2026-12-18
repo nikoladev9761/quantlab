@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,18 @@ from typing import Any
 from quantlab_core.inspect.arch_registry import resolve_architecture
 from quantlab_core.inspect.safetensors_header import parse_safetensors_headers
 from quantlab_core.ir.topology import ModelTopology
+
+_HF_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def is_hf_repo_id(source: str) -> bool:
+    """Return True if source looks like a Hugging Face Hub repo ID (`org/model`) rather than a local path."""
+    text = source.strip()
+    if not text or "\\" in text or ":" in text or text.startswith((".", "/", "~")):
+        return False
+    if Path(text).exists():
+        return False
+    return bool(_HF_REPO_ID_RE.match(text))
 
 
 def _read_tokenizer_vocab_size(model_dir: Path, fallback_vocab_size: int) -> int:

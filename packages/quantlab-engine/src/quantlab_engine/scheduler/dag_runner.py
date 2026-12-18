@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import contextlib
 import importlib.metadata
 import io
 import json
 import shutil
 import tarfile
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -252,6 +255,7 @@ class PipelineRunner:
         budget: Budget | None = None,
         event_callback: Callable[[Any], None] | None = None,
         run_probe: bool = False,
+        extra_cpu_stages: Sequence[tuple[StageNode, Callable[[], None]]] | None = None,
     ) -> JobRunResult:
         gate_policy.validate()
         job_export_dir = self.export_root / job.job_id
@@ -269,7 +273,9 @@ class PipelineRunner:
         else:
             purged_paths = purge_unsealed_staging(job_export_dir)
 
-        model_dir = Path(job.model_source)
+        from quantlab_engine.codecs.base_helpers import resolve_model_source_dir
+
+        model_dir = resolve_model_source_dir(job.model_source, self.scratch_root)
         topo = inspect_model_dir(model_dir)
         suite = load_suite(job.suite, user_topics=gate_policy.user_topics)
         suite_tasks = tuple(job.extra.get("tasks_override", suite.tasks))
@@ -381,7 +387,7 @@ class PipelineRunner:
         )
         t_base = time.monotonic()
         baseline_items = self._get_or_eval_baseline(
-            job.model_source,
+            str(model_dir),
             topo,
             suite_tasks,
             limit=eff_limit,
@@ -452,6 +458,17 @@ class PipelineRunner:
                     gpu_tokens=max(1, est_vec.gpu_tokens) if est_vec.gpu_tokens else 1,
                 ),
             )
+
+        state_lock = threading.Lock()
+        async_stage_fns: dict[str, Callable[[], None]] = {}
+        if extra_cpu_stages:
+            for cpu_node, cpu_fn in extra_cpu_stages:
+                if cpu_node.resources.gpu_tokens != 0:
+                    raise ValueError(
+                        f"extra_cpu_stages node '{cpu_node.stage_id}' must declare gpu_tokens=0"
+                    )
+                dag_nodes[cpu_node.stage_id] = cpu_node
+                async_stage_fns[cpu_node.stage_id] = cpu_fn
 
         dag_state = DAGState(
             nodes=dag_nodes,
@@ -529,160 +546,249 @@ class PipelineRunner:
         ) if time_est else 0.0
 
         cancelled = False
-        while not PipelineDAGKernel.is_done(dag_state):
-            if cancel_token is not None and cancel_token.is_cancelled:
-                cancelled = True
-                break
-            if not eff_budget.allows_start():
-                for sid, node in dag_state.nodes.items():
-                    if sid not in dag_state.completed and node.track_id not in dag_state.failed_tracks:
-                        job_res.track_errors[node.track_id] = (
-                            f"{BudgetExhaustedError.__name__}: Wall-clock budget exhausted"
-                        )
-                break
+        pending_async_cleanup: dict[str, Callable[[], None]] = {}
+        in_flight: dict[concurrent.futures.Future[Any], tuple[StageNode, float, float]] = {}
 
-            dag_state, started = PipelineDAGKernel.schedule_ready(dag_state, time.monotonic())
-            if not started:
-                for sid, node in dag_state.nodes.items():
-                    if sid not in dag_state.completed and node.track_id not in dag_state.failed_tracks:
-                        job_res.track_errors.setdefault(
-                            node.track_id,
-                            "E_RESOURCE_CAPACITY: Stage 5D resource footprint exceeds host capacity",
-                        )
-                break
+        def _spawn_cpu_stage(pub_node: StageNode, pub_fn: Callable[[], None], cleanup_fn: Callable[[], None]) -> None:
+            nonlocal dag_state
+            new_nodes = dict(dag_state.nodes)
+            new_nodes[pub_node.stage_id] = pub_node
+            dag_state = DAGState(
+                nodes=new_nodes,
+                active=dag_state.active,
+                completed=dag_state.completed,
+                failed_tracks=dag_state.failed_tracks,
+                capacity=dag_state.capacity,
+                t0_s=dag_state.t0_s,
+                limit_s=dag_state.limit_s,
+                finalize_s=dag_state.finalize_s,
+            )
+            async_stage_fns[pub_node.stage_id] = pub_fn
+            pending_async_cleanup[pub_node.stage_id] = cleanup_fn
 
-            for node in started:
-                codec_id = node.track_id
-                track_pred = (
-                    time_est.stage_breakdown_s.get(f"track:{codec_id}", 60.0)
-                    if time_est
-                    else 60.0
-                )
-                eta_pt, eta_lo, eta_hi = ewma.predict_remaining(remaining_unscaled_s)
-                _emit(
-                    StageStartedEvent(
-                        job_id=job.job_id,
-                        stage_id=node.stage_id,
-                        track_id=codec_id,
-                        estimated_seconds=round(track_pred * ewma.scale, 1),
-                    )
-                )
-                _emit(
-                    StageProgressEvent(
-                        job_id=job.job_id,
-                        stage_id=node.stage_id,
-                        track_id=codec_id,
-                        fraction=0.0,
-                        message=f"Starting {codec_id} track",
-                        eta_seconds=round(eta_pt, 1),
-                        eta_low_seconds=round(eta_lo, 1),
-                        eta_high_seconds=round(eta_hi, 1),
-                        ewma_scale=round(ewma.scale, 4),
-                    )
-                )
-                t_track = time.monotonic()
-                try:
-                    if cancel_token is not None:
-                        cancel_token.check()
-                    eff_budget.require_budget(node.stage_id)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="ql-dag") as pool:
+            try:
+                while (not PipelineDAGKernel.is_done(dag_state)) or in_flight:
+                    if cancel_token is not None and cancel_token.is_cancelled:
+                        cancelled = True
+                        break
 
-                    orig_offload = float(getattr(self.daemon, "extra_cpu_offload_fraction", 0.0))
+                    if not eff_budget.allows_start():
+                        if not in_flight:
+                            for sid, node in dag_state.nodes.items():
+                                if sid not in dag_state.completed and node.track_id not in dag_state.failed_tracks:
+                                    job_res.track_errors[node.track_id] = (
+                                        f"{BudgetExhaustedError.__name__}: Wall-clock budget exhausted"
+                                    )
+                            break
+                    else:
+                        dag_state, started = PipelineDAGKernel.schedule_ready(dag_state, time.monotonic())
+                        if not started and not in_flight:
+                            for sid, node in dag_state.nodes.items():
+                                if sid not in dag_state.completed and node.track_id not in dag_state.failed_tracks:
+                                    job_res.track_errors.setdefault(
+                                        node.track_id,
+                                        "E_RESOURCE_CAPACITY: Stage 5D resource footprint exceeds host capacity",
+                                    )
+                            break
 
-                    def _run_track(
-                        widen_offload: bool,
-                        *,
-                        _orig_offload: float = orig_offload,
-                        _cid: str = codec_id,
-                    ) -> None:
-                        if widen_offload:
-                            # §6.2 & docker-guide.md L469: ONLY widen CPU offload on E_GPU_OOM, never shrink batch size
-                            self.daemon.extra_cpu_offload_fraction = min(1.0, _orig_offload + 0.20)
-                        else:
-                            self.daemon.extra_cpu_offload_fraction = _orig_offload
-                        try:
-                            self._execute_track(
-                                job=job,
-                                topo=topo,
-                                assets=assets,
-                                suite_tasks=suite_tasks,
-                                baseline_items=baseline_items,
-                                gate_policy=gate_policy,
-                                strat_ctx=strat_ctx,
-                                track=track_map[_cid],
-                                codec=self.codecs[_cid],
-                                limit_per_task=eff_limit,
-                                force_digest_handle=force_digest_handle or widen_offload,
-                                resamples=resamples,
-                                enable_runtime_check=enable_runtime_check,
-                                job_res=job_res,
-                                cancel_token=cancel_token,
-                                budget=eff_budget,
-                                event_callback=_emit,
+                        for node in started:
+                            codec_id = node.track_id
+                            t_stage = time.monotonic()
+                            if node.stage_id in async_stage_fns:
+                                # True gpu_tokens=0 concurrent CPU/network stage (§6.2)
+                                fn = async_stage_fns[node.stage_id]
+                                with state_lock:
+                                    _emit(
+                                        StageStartedEvent(
+                                            job_id=job.job_id,
+                                            stage_id=node.stage_id,
+                                            track_id=codec_id,
+                                            estimated_seconds=10.0,
+                                        )
+                                    )
+                                fut = pool.submit(fn)
+                                in_flight[fut] = (node, t_stage, 0.0)
+                                continue
+
+                            track_pred = (
+                                time_est.stage_breakdown_s.get(f"track:{codec_id}", 60.0)
+                                if time_est
+                                else 60.0
                             )
-                        finally:
-                            self.daemon.extra_cpu_offload_fraction = _orig_offload
+                            with state_lock:
+                                eta_pt, eta_lo, eta_hi = ewma.predict_remaining(remaining_unscaled_s)
+                                _emit(
+                                    StageStartedEvent(
+                                        job_id=job.job_id,
+                                        stage_id=node.stage_id,
+                                        track_id=codec_id,
+                                        estimated_seconds=round(track_pred * ewma.scale, 1),
+                                    )
+                                )
+                                _emit(
+                                    StageProgressEvent(
+                                        job_id=job.job_id,
+                                        stage_id=node.stage_id,
+                                        track_id=codec_id,
+                                        fraction=0.0,
+                                        message=f"Starting {codec_id} track",
+                                        eta_seconds=round(eta_pt, 1),
+                                        eta_low_seconds=round(eta_lo, 1),
+                                        eta_high_seconds=round(eta_hi, 1),
+                                        ewma_scale=round(ewma.scale, 4),
+                                    )
+                                )
 
-                    run_with_gpu_oom_retry(_run_track, max_retries=1, cancel_token=cancel_token)
-                    dag_state = PipelineDAGKernel.complete_stage(dag_state, node.stage_id)
-                    track_actual = max(0.05, time.monotonic() - t_track)
-                    if eff_limit is None and track_pred > 0:
-                        ewma.observe(f"track:{codec_id}", track_actual, track_pred)
-                    remaining_unscaled_s = max(0.0, remaining_unscaled_s - track_pred)
-                    if codec_id not in ledger.completed_tracks:
-                        ledger.completed_tracks.append(codec_id)
-                    for art in job_res.sealed_artifacts:
-                        if art.codec_id == codec_id:
-                            ledger.sealed_artifacts[codec_id] = {
-                                "artifact_id": art.artifact_id,
-                                "codec_id": art.codec_id,
-                                "variant_id": art.variant_id,
-                                "artifact_dir": art.artifact_dir,
-                                "total_bytes": art.total_bytes,
-                            }
-                    ledger.ewma_state = ewma.to_dict()
-                    save_job_ledger(job_export_dir, ledger)
-                    _emit(
-                        StageFinishedEvent(
-                            job_id=job.job_id,
-                            stage_id=node.stage_id,
-                            track_id=codec_id,
-                            status="ok",
-                            elapsed_seconds=round(track_actual, 3),
-                        )
+                            def _exec_gpu_track(
+                                _node: StageNode = node,
+                                _cid: str = codec_id,
+                            ) -> tuple[StageNode, Callable[[], None], Callable[[], None]] | None:
+                                if cancel_token is not None:
+                                    cancel_token.check()
+                                eff_budget.require_budget(_node.stage_id)
+                                orig_offload = float(
+                                    getattr(self.daemon, "extra_cpu_offload_fraction", 0.0)
+                                )
+                                deferred_box: list[
+                                    tuple[StageNode, Callable[[], None], Callable[[], None]]
+                                ] = []
+
+                                def _run_track(widen_offload: bool) -> None:
+                                    if widen_offload:
+                                        # §6.2 & docker-guide.md L469: ONLY widen CPU offload on E_GPU_OOM
+                                        self.daemon.extra_cpu_offload_fraction = min(
+                                            1.0, orig_offload + 0.20
+                                        )
+                                    else:
+                                        self.daemon.extra_cpu_offload_fraction = orig_offload
+                                    try:
+                                        deferred = self._execute_track(
+                                            job=job,
+                                            topo=topo,
+                                            assets=assets,
+                                            suite_tasks=suite_tasks,
+                                            baseline_items=baseline_items,
+                                            gate_policy=gate_policy,
+                                            strat_ctx=strat_ctx,
+                                            track=track_map[_cid],
+                                            codec=self.codecs[_cid],
+                                            limit_per_task=eff_limit,
+                                            force_digest_handle=force_digest_handle or widen_offload,
+                                            resamples=resamples,
+                                            enable_runtime_check=enable_runtime_check,
+                                            job_res=job_res,
+                                            cancel_token=cancel_token,
+                                            budget=eff_budget,
+                                            event_callback=_emit,
+                                            state_lock=state_lock,
+                                            allow_async_publish=(
+                                                len(tracks) > 1 or bool(extra_cpu_stages)
+                                            ),
+                                        )
+                                        if deferred is not None:
+                                            deferred_box.append(deferred)
+                                    finally:
+                                        self.daemon.extra_cpu_offload_fraction = orig_offload
+
+                                run_with_gpu_oom_retry(
+                                    _run_track, max_retries=1, cancel_token=cancel_token
+                                )
+                                return deferred_box[-1] if deferred_box else None
+
+                            fut = pool.submit(_exec_gpu_track)
+                            in_flight[fut] = (node, t_stage, track_pred)
+
+                    if not in_flight:
+                        continue
+
+                    done_futs, _ = concurrent.futures.wait(
+                        in_flight.keys(),
+                        return_when=concurrent.futures.FIRST_COMPLETED,
                     )
-                except JobCancelledError as exc:
-                    cancelled = True
-                    dag_state = PipelineDAGKernel.fail_stage(dag_state, node.stage_id)
-                    job_res.track_errors[codec_id] = f"{type(exc).__name__}: {exc}"
-                    _emit(
-                        StageFinishedEvent(
-                            job_id=job.job_id,
-                            stage_id=node.stage_id,
-                            track_id=codec_id,
-                            status="cancelled",
-                            elapsed_seconds=round(time.monotonic() - t_track, 3),
-                            error_code=E_CANCELLED,
-                            error_detail=str(exc),
-                        )
-                    )
-                    break
-                except Exception as exc:  # noqa: BLE001 - track isolation boundary captures failures per codec track
-                    err_code = classify_stage_exception(exc)
-                    job_res.track_errors[codec_id] = f"{type(exc).__name__}: {exc}"
-                    ledger.failed_tracks[codec_id] = f"{err_code}: {exc}"
-                    save_job_ledger(job_export_dir, ledger)
-                    dag_state = PipelineDAGKernel.fail_stage(dag_state, node.stage_id)
-                    _emit(
-                        StageFinishedEvent(
-                            job_id=job.job_id,
-                            stage_id=node.stage_id,
-                            track_id=codec_id,
-                            status="failed",
-                            elapsed_seconds=round(time.monotonic() - t_track, 3),
-                            error_code=err_code,
-                            error_detail=str(exc),
-                        )
-                    )
+                    for fut in done_futs:
+                        node, t_stage, track_pred = in_flight.pop(fut)
+                        codec_id = node.track_id
+                        is_cpu_stage = node.stage_id in async_stage_fns
+                        pending_async_cleanup.pop(node.stage_id, None)
+                        try:
+                            stage_ret = fut.result()
+                            dag_state = PipelineDAGKernel.complete_stage(dag_state, node.stage_id)
+                            stage_actual = max(0.05, time.monotonic() - t_stage)
+                            with state_lock:
+                                if not is_cpu_stage:
+                                    if eff_limit is None and track_pred > 0:
+                                        ewma.observe(f"track:{codec_id}", stage_actual, track_pred)
+                                    remaining_unscaled_s = max(0.0, remaining_unscaled_s - track_pred)
+                                    if stage_ret is None and codec_id not in ledger.completed_tracks:
+                                        ledger.completed_tracks.append(codec_id)
+                                elif node.stage_id.startswith("publish:") and codec_id not in ledger.completed_tracks:
+                                    ledger.completed_tracks.append(codec_id)
+                                for art in job_res.sealed_artifacts:
+                                    if art.codec_id == codec_id:
+                                        ledger.sealed_artifacts[codec_id] = {
+                                            "artifact_id": art.artifact_id,
+                                            "codec_id": art.codec_id,
+                                            "variant_id": art.variant_id,
+                                            "artifact_dir": art.artifact_dir,
+                                            "total_bytes": art.total_bytes,
+                                        }
+                                ledger.ewma_state = ewma.to_dict()
+                                save_job_ledger(job_export_dir, ledger)
+                                _emit(
+                                    StageFinishedEvent(
+                                        job_id=job.job_id,
+                                        stage_id=node.stage_id,
+                                        track_id=codec_id,
+                                        status="ok",
+                                        elapsed_seconds=round(stage_actual, 3),
+                                    )
+                                )
+                            if not is_cpu_stage and stage_ret is not None:
+                                pub_node, pub_fn, cleanup_fn = stage_ret
+                                _spawn_cpu_stage(pub_node, pub_fn, cleanup_fn)
+                        except JobCancelledError as exc:
+                            cancelled = True
+                            dag_state = PipelineDAGKernel.fail_stage(dag_state, node.stage_id)
+                            with state_lock:
+                                job_res.track_errors[codec_id] = f"{type(exc).__name__}: {exc}"
+                                _emit(
+                                    StageFinishedEvent(
+                                        job_id=job.job_id,
+                                        stage_id=node.stage_id,
+                                        track_id=codec_id,
+                                        status="cancelled",
+                                        elapsed_seconds=round(time.monotonic() - t_stage, 3),
+                                        error_code=E_CANCELLED,
+                                        error_detail=str(exc),
+                                    )
+                                )
+                        except Exception as exc:  # noqa: BLE001 - track isolation boundary captures failures per codec track
+                            err_code = classify_stage_exception(exc)
+                            dag_state = PipelineDAGKernel.fail_stage(dag_state, node.stage_id)
+                            with state_lock:
+                                job_res.track_errors[codec_id] = f"{type(exc).__name__}: {exc}"
+                                ledger.failed_tracks[codec_id] = f"{err_code}: {exc}"
+                                save_job_ledger(job_export_dir, ledger)
+                                _emit(
+                                    StageFinishedEvent(
+                                        job_id=job.job_id,
+                                        stage_id=node.stage_id,
+                                        track_id=codec_id,
+                                        status="failed",
+                                        elapsed_seconds=round(time.monotonic() - t_stage, 3),
+                                        error_code=err_code,
+                                        error_detail=str(exc),
+                                    )
+                                )
+            finally:
+                # Drain any remaining in-flight futures and reclaim any unstarted async /dev/shm handles
+                for fut in list(in_flight.keys()):
+                    with contextlib.suppress(Exception):
+                        fut.result()
+                for cleanup_fn in pending_async_cleanup.values():
+                    with contextlib.suppress(Exception):
+                        cleanup_fn()
 
         if cancelled or (cancel_token is not None and cancel_token.is_cancelled):
             job_res.status = "CANCELLED"
@@ -722,12 +828,15 @@ class PipelineRunner:
         cancel_token: CancelToken | None = None,
         budget: Budget | None = None,
         event_callback: Callable[[Any], None] | None = None,
-    ) -> None:
+        state_lock: threading.Lock | None = None,
+        allow_async_publish: bool = False,
+    ) -> tuple[StageNode, Callable[[], None], Callable[[], None]] | None:
         ledger = WeightedAlphaLedger(
             track.alpha_schedule, familywise_confidence=gate_policy.familywise_confidence
         )
         history: list[CandidateView] = []
         work_root = Path("/tmp/quantlab") if Path("/tmp/quantlab").exists() else self.scratch_root
+        lock = state_lock or threading.Lock()
 
         for step in range(track.max_candidates):
             if cancel_token is not None:
@@ -758,18 +867,20 @@ class PipelineRunner:
                 job_id=job.job_id,
                 candidate_id=cand_id,
                 work_dir=work_root / job.job_id / cand_id,
-                source_dir=Path(job.model_source),
+                source_dir=Path(topo.source_path),
                 hardware=self.hardware,
                 persistence=job.persistence,
                 test_mode=job.test_mode,
                 metadata={
                     "topology": topo,
                     "force_digest_handle": dyn_force_digest,
+                    "data_dir": self.scratch_root,
                     **job.extra,
                 },
             )
 
             handle = codec.quantize(recipe, assets, job.persistence, stage_ctx)
+            ownership_transferred = False
             try:
                 if cancel_token is not None:
                     cancel_token.check()
@@ -880,77 +991,150 @@ class PipelineRunner:
 
                 if decision.passed and job.publish:
                     art_id = f"{track.codec_id}-{recipe.variant_id.replace('+', '_')}"
-                    rt_box: list[RuntimeCheckResult] = []
 
-                    def _verify_staged(
-                        stage_dir: Path,
-                        *,
-                        _ctx: StrategyContext = stage_ctx,
-                        _box: list[RuntimeCheckResult] = rt_box,
-                    ) -> RuntimeCheckResult:
-                        rt_res = codec.verify_runtime(stage_dir, self.hardware, _ctx)
-                        _box.append(rt_res)
-                        return rt_res
-
-                    sealed, report = self.store.publish(
-                        job_id=job.job_id,
-                        artifact_id=art_id,
-                        topology=topo,
-                        codec=codec,
-                        candidate=handle,
-                        recipe=recipe,
-                        gate_policy=gate_policy,
-                        alpha_used=alpha_j,
-                        baseline_items=baseline_items,
-                        candidate_items=cand_items,
-                        suite_tasks=suite_tasks,
-                        ctx=stage_ctx,
-                        runtime_check_fn=_verify_staged if enable_runtime_check else None,
-                        report_extra={"suite": job.suite},
-                    )
-                    if rt_box:
-                        rt = rt_box[-1]
-                        cand_res = CandidateResult(
-                            candidate_id=cand_res.candidate_id,
-                            codec_id=cand_res.codec_id,
-                            variant_id=cand_res.variant_id,
-                            recipe=cand_res.recipe,
-                            handle_kind=cand_res.handle_kind,
-                            artifact_bytes=sealed.total_bytes,
-                            artifact_paths=tuple(sealed.file_sha256.keys()),
-                            screens=cand_res.screens,
-                            kld=cand_res.kld,
-                            ppl=rt.value if "ppl" in rt.metric_name else cand_res.ppl,
-                            gate_decision=decision,
-                            runtime_check=rt,
-                        )
-                    job_res.results.append(cand_res)
-                    job_res.sealed_artifacts.append(sealed)
-                    job_res.reports.append(report)
-                    if event_callback is not None:
-                        event_callback(
-                            ArtifactSealedEvent(
-                                job_id=job.job_id,
-                                artifact_id=sealed.artifact_id,
-                                codec_id=sealed.codec_id,
-                                variant_id=sealed.variant_id,
-                                artifact_dir=sealed.artifact_dir,
-                                total_bytes=sealed.total_bytes,
-                                report_path=sealed.report_path,
-                                verified_manifest_path=sealed.verified_manifest_path,
+                    def _finalize_publish(
+                        _handle: Any = handle,
+                        _cand_res: CandidateResult = cand_res,
+                        _cand_items: dict[str, list[PerItemOutcome]] = cand_items,
+                        _recipe: Any = recipe,
+                        _alpha_j: float = alpha_j,
+                        _stage_ctx: StageContext = stage_ctx,
+                        _art_id: str = art_id,
+                        _decision: GateDecision = decision,
+                        _pre_rt: RuntimeCheckResult | None = None,
+                    ) -> None:
+                        rt_box: list[RuntimeCheckResult] = []
+                        if _pre_rt is not None:
+                            rt_box.append(_pre_rt)
+                            rt_fn: Callable[[Path], RuntimeCheckResult] | None = (
+                                (lambda _d, _r=_pre_rt: _r) if enable_runtime_check else None
                             )
+                        elif enable_runtime_check:
+                            def _verify_staged(stage_dir: Path) -> RuntimeCheckResult:
+                                rt_res = codec.verify_runtime(stage_dir, self.hardware, _stage_ctx)
+                                rt_box.append(rt_res)
+                                return rt_res
+
+                            rt_fn = _verify_staged
+                        else:
+                            rt_fn = None
+
+                        sealed, report = self.store.publish(
+                            job_id=job.job_id,
+                            artifact_id=_art_id,
+                            topology=topo,
+                            codec=codec,
+                            candidate=_handle,
+                            recipe=_recipe,
+                            gate_policy=gate_policy,
+                            alpha_used=_alpha_j,
+                            baseline_items=baseline_items,
+                            candidate_items=_cand_items,
+                            suite_tasks=suite_tasks,
+                            ctx=_stage_ctx,
+                            runtime_check_fn=rt_fn,
+                            report_extra={"suite": job.suite},
                         )
+                        final_cand = _cand_res
+                        if rt_box:
+                            rt = rt_box[-1]
+                            final_cand = CandidateResult(
+                                candidate_id=_cand_res.candidate_id,
+                                codec_id=_cand_res.codec_id,
+                                variant_id=_cand_res.variant_id,
+                                recipe=_cand_res.recipe,
+                                handle_kind=_cand_res.handle_kind,
+                                artifact_bytes=sealed.total_bytes,
+                                artifact_paths=tuple(sealed.file_sha256.keys()),
+                                screens=_cand_res.screens,
+                                kld=_cand_res.kld,
+                                ppl=rt.value if "ppl" in rt.metric_name else _cand_res.ppl,
+                                gate_decision=_decision,
+                                runtime_check=rt,
+                            )
+                        with lock:
+                            job_res.results.append(final_cand)
+                            job_res.sealed_artifacts.append(sealed)
+                            job_res.reports.append(report)
+                            if event_callback is not None:
+                                event_callback(
+                                    ArtifactSealedEvent(
+                                        job_id=job.job_id,
+                                        artifact_id=sealed.artifact_id,
+                                        codec_id=sealed.codec_id,
+                                        variant_id=sealed.variant_id,
+                                        artifact_dir=sealed.artifact_dir,
+                                        total_bytes=sealed.total_bytes,
+                                        report_path=sealed.report_path,
+                                        verified_manifest_path=sealed.verified_manifest_path,
+                                    )
+                                )
+
+                    # Overlap CPU/disk staging & sealing (gpu_tokens=0) with next GPU track when
+                    # ShmBufferHandle already holds the verified bytes in /dev/shm (§6.2).
+                    if allow_async_publish and isinstance(handle, ShmBufferHandle):
+                        pre_rt = (
+                            codec.verify_runtime(handle.shm_dir, self.hardware, stage_ctx)
+                            if enable_runtime_check
+                            else None
+                        )
+                        if pre_rt is not None and not pre_rt.passed:
+                            raise RuntimeError(
+                                f"Runtime verification failed for {art_id}: {pre_rt.details}"
+                            )
+                        cap_vec = self.hardware.capacity_vector()
+                        pub_ram = min(max(0, handle.total_bytes), max(0, cap_vec.ram_plus_shm_bytes // 2))
+                        pub_disk = min(max(0, handle.total_bytes), max(0, cap_vec.export_disk_bytes))
+                        pub_node = StageNode(
+                            stage_id=f"publish:{track.codec_id}",
+                            track_id=track.codec_id,
+                            resources=ResourceVector(
+                                vram_bytes=0,
+                                ram_plus_shm_bytes=pub_ram,
+                                scratch_disk_bytes=0,
+                                export_disk_bytes=pub_disk,
+                                gpu_tokens=0,
+                            ),
+                            depends_on=(f"track:{track.codec_id}",),
+                        )
+
+                        def _cleanup_handle(
+                            _h: ShmBufferHandle = handle,
+                            _wdir: Path = stage_ctx.work_dir,
+                        ) -> None:
+                            if hasattr(codec, "release_quantized"):
+                                codec.release_quantized(_h)
+                            if _h.shm_dir.exists():
+                                shutil.rmtree(_h.shm_dir, ignore_errors=True)
+                            if _wdir.exists():
+                                shutil.rmtree(_wdir, ignore_errors=True)
+
+                        def _run_async_pub(
+                            _pre: RuntimeCheckResult | None = pre_rt,
+                        ) -> None:
+                            try:
+                                _finalize_publish(_pre_rt=_pre)
+                            finally:
+                                _cleanup_handle()
+
+                        ownership_transferred = True
+                        return pub_node, _run_async_pub, _cleanup_handle
+
+                    _finalize_publish()
                     break
                 else:
-                    job_res.results.append(cand_res)
+                    with lock:
+                        job_res.results.append(cand_res)
             finally:
-                # Zero-Waste I/O: evict codec RAM caches & reclaim ephemeral /dev/shm candidate files immediately (F-13)
-                if hasattr(codec, "release_quantized"):
-                    codec.release_quantized(handle)
-                if isinstance(handle, ShmBufferHandle) and handle.shm_dir.exists():
-                    shutil.rmtree(handle.shm_dir, ignore_errors=True)
-                if stage_ctx.work_dir.exists():
-                    shutil.rmtree(stage_ctx.work_dir, ignore_errors=True)
+                # Zero-Waste I/O: evict codec RAM caches & reclaim ephemeral /dev/shm immediately (F-13)
+                if not ownership_transferred:
+                    if hasattr(codec, "release_quantized"):
+                        codec.release_quantized(handle)
+                    if isinstance(handle, ShmBufferHandle) and handle.shm_dir.exists():
+                        shutil.rmtree(handle.shm_dir, ignore_errors=True)
+                    if stage_ctx.work_dir.exists():
+                        shutil.rmtree(stage_ctx.work_dir, ignore_errors=True)
+        return None
 
 
 def _discover_server_solver() -> OptimizationSolver:

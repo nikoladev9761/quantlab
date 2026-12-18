@@ -136,6 +136,8 @@ def build_release_bundle(
     fetch_lgpl_sources: bool = False,
     sign_cmd: str | None = None,
     build_installer: bool = False,
+    platform_tag: str | None = None,
+    run_self_test: bool = False,
 ) -> dict[str, Any]:
     """Build --onedir client zip, LGPL-3.0 Qt/PySide6 source tarball, and signed manifest.json."""
     norm_version = version.strip().lstrip("v")
@@ -218,6 +220,20 @@ def build_release_bundle(
 
         eff_sign = sign_cmd or os.environ.get("QUANTLAB_WINDOWS_SIGN_CMD", "").strip()
         exe_file = onedir_path / ("quantlab-client.exe" if os.name == "nt" else "quantlab-client")
+        if run_self_test and exe_file.is_file():
+            st_env = dict(os.environ)
+            st_env.setdefault("QT_QPA_PLATFORM", "offscreen")
+            st_proc = subprocess.run(
+                [str(exe_file), "--self-test"],
+                capture_output=True,
+                text=True,
+                env=st_env,
+                timeout=60.0,
+                check=True,
+            )
+            st_payload = json.loads(st_proc.stdout.strip().splitlines()[-1])
+            if not (st_payload.get("ok") is True and st_payload.get("frozen") is True):
+                raise RuntimeError(f"Frozen binary --self-test failed: {st_payload}")
         if eff_sign and exe_file.is_file():
             cmd_parts = [*shlex.split(eff_sign), str(exe_file)]
             subprocess.run(cmd_parts, check=True)
@@ -288,7 +304,12 @@ def build_release_bundle(
         finally:
             shutil.rmtree(dist_alias, ignore_errors=True)
 
-    asset_name = f"quantlab-client-{norm_version}.zip"
+    norm_plat = (platform_tag or "").strip().lower()
+    asset_name = (
+        f"quantlab-client-{norm_version}-{norm_plat}.zip"
+        if norm_plat
+        else f"quantlab-client-{norm_version}.zip"
+    )
     asset_path = output_dir / asset_name
     with zipfile.ZipFile(asset_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for fp in sorted(onedir_path.rglob("*")):
@@ -404,6 +425,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fetch-lgpl-sources", action="store_true", default=False)
     parser.add_argument("--sign-cmd", default=None)
     parser.add_argument("--build-installer", action="store_true", default=False)
+    parser.add_argument("--platform", default=None, help="Optional platform suffix (windows-x64 / linux-x64)")
+    parser.add_argument("--self-test", action="store_true", default=False, help="Run frozen --self-test before zipping")
     args = parser.parse_args(argv)
     eff_version = args.version or _detect_latest_git_tag()
     res = build_release_bundle(
@@ -417,6 +440,8 @@ def main(argv: list[str] | None = None) -> int:
         fetch_lgpl_sources=args.fetch_lgpl_sources,
         sign_cmd=args.sign_cmd,
         build_installer=args.build_installer,
+        platform_tag=args.platform,
+        run_self_test=args.self_test,
     )
     print(json.dumps(res, indent=2))
     return 0

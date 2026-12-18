@@ -481,3 +481,61 @@ def iter_safetensors_layers(
                         tensor = tensor.to(torch.bfloat16)
                     out_tensors[tname] = tensor
         yield gkey, out_tensors
+
+
+def resolve_model_source_dir(model_source: str, scratch_root: Path | None = None) -> Path:
+    """Resolve local HF checkpoint dir or download an HF Hub repo ID into scratch cache."""
+    from quantlab_core.inspect import is_hf_repo_id
+
+    candidate = Path(model_source)
+    if candidate.is_dir():
+        return candidate
+    if is_hf_repo_id(model_source):
+        from huggingface_hub import snapshot_download
+
+        repo_id = model_source.strip()
+        if scratch_root is not None:
+            cache_dir: str | None = str(scratch_root / "hf-cache" / "hub")
+        else:
+            hf_home = os.environ.get("HF_HOME")
+            cache_dir = (
+                os.environ.get("HUGGINGFACE_HUB_CACHE")
+                or os.environ.get("HF_HUB_CACHE")
+                or (str(Path(hf_home) / "hub") if hf_home else None)
+            )
+        token = os.environ.get("HF_TOKEN") or None
+        ignore_non_safetensors = [
+            "*.bin",
+            "*.bin.index.json",
+            "*.pt",
+            "*.pth",
+            "consolidated*",
+            "*.msgpack",
+            "*.h5",
+            "*.ot",
+            "original/*",
+        ]
+        # Prefer already-cached local safetensors snapshot with zero network traffic
+        try:
+            cached_dir = Path(
+                snapshot_download(
+                    repo_id=repo_id,
+                    cache_dir=cache_dir,
+                    token=token,
+                    local_files_only=True,
+                    ignore_patterns=ignore_non_safetensors,
+                )
+            )
+            if (cached_dir / "config.json").is_file() and any(cached_dir.glob("*.safetensors")):
+                return cached_dir
+        except Exception:  # noqa: BLE001, S110 - fall through to online download if not cached
+            pass
+
+        local_dir = snapshot_download(
+            repo_id=repo_id,
+            cache_dir=cache_dir,
+            token=token,
+            ignore_patterns=ignore_non_safetensors,
+        )
+        return Path(local_dir)
+    return candidate

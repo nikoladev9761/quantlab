@@ -57,6 +57,8 @@ class StdioJobServer:
         host_status_interval_s: float = 30.0,
         runner_factory: Callable[[], PipelineRunner] | None = None,
         exam_runner_factory: Callable[[PipelineRunner], ExamRunner] | None = None,
+        api_base_url: str | None = None,
+        api_key: str | None = None,
     ) -> None:
         self._stdin = stdin if stdin is not None else sys.stdin
         self._proto_out = stdout if stdout is not None else sys.stdout
@@ -64,6 +66,8 @@ class StdioJobServer:
         self.export_root = export_root
         self.scratch_root = scratch_root
         self.host_status_interval_s = max(0.05, float(host_status_interval_s))
+        self._api_base_url = (api_base_url or "").strip() or None
+        self._api_key = (api_key or "").strip() or None
         self._runner_factory = runner_factory or self._default_runner_factory
         self._exam_runner_factory = exam_runner_factory or self._default_exam_runner_factory
 
@@ -95,12 +99,39 @@ class StdioJobServer:
                 out["scratch_disk_free_bytes"] = self._last_host_scratch_free
             return out
 
+    def _resolve_solver(self, extra: dict[str, Any] | None = None) -> Any:
+        import os
+
+        from quantlab_engine.solvers import CloudBrainSolverProxy, WeightedLadderSolver
+
+        ex = extra or {}
+        api_url = str(
+            ex.get("cloud_brain_api_url")
+            or self._api_base_url
+            or os.environ.get("QUANTLAB_API_URL", "")
+        ).strip()
+        api_key = str(
+            ex.get("cloud_brain_api_key")
+            or self._api_key
+            or os.environ.get("QUANTLAB_API_KEY", "")
+        ).strip()
+        fallback = WeightedLadderSolver()
+        if api_url and api_key:
+            return CloudBrainSolverProxy(
+                api_base_url=api_url,
+                api_key=api_key,
+                fallback_solver=fallback,
+                client_version=__version__,
+            )
+        return fallback
+
     def _default_runner_factory(self) -> PipelineRunner:
         from quantlab_engine.scheduler.dag_runner import PipelineRunner
 
         return PipelineRunner(
             export_root=self.export_root,
             scratch_root=self.scratch_root,
+            solver=self._resolve_solver(),
             live_host_status=self._live_host_status_snapshot,
         )
 
@@ -243,6 +274,8 @@ class StdioJobServer:
     def _handle_start_job(self, req: StartJobRequest) -> None:
         t0 = time.monotonic()
         runner = self._get_runner()
+        if req.extra.get("cloud_brain_api_url") and req.extra.get("cloud_brain_api_key"):
+            runner.solver = self._resolve_solver(req.extra)
         cancel_tok = CancelToken()
         with self._state_lock:
             self._active_job_id = req.job_id
@@ -322,9 +355,12 @@ class StdioJobServer:
                     suite_mode=spec.suite_mode,
                 )
             )
+            from quantlab_engine.codecs.base_helpers import resolve_model_source_dir
+
             runner = self._get_runner()
             exam_runner = self._exam_runner_factory(runner)
-            topo = inspect_model_dir(Path(req.model_source))
+            resolved_model_dir = resolve_model_source_dir(req.model_source, self.scratch_root)
+            topo = inspect_model_dir(resolved_model_dir)
             codec = None
             if isinstance(target, ArtifactExamTarget):
                 codec = runner.codecs.get(target.codec_id)
@@ -335,7 +371,7 @@ class StdioJobServer:
             card = exam_runner.run_exam(
                 target=target,
                 spec=spec,
-                model_source=req.model_source,
+                model_source=str(resolved_model_dir),
                 topo=topo,
                 codec=codec,
                 dev_limit=req.dev_limit or 50,
@@ -391,6 +427,8 @@ def serve_stdio(
     export_root: Path = Path("/export"),
     scratch_root: Path = Path("/data"),
     host_status_interval_s: float = 30.0,
+    api_base_url: str | None = None,
+    api_key: str | None = None,
 ) -> int:
     """Convenience entrypoint for `quantlab serve-job`."""
     return StdioJobServer(
@@ -399,4 +437,6 @@ def serve_stdio(
         export_root=export_root,
         scratch_root=scratch_root,
         host_status_interval_s=host_status_interval_s,
+        api_base_url=api_base_url,
+        api_key=api_key,
     ).serve()

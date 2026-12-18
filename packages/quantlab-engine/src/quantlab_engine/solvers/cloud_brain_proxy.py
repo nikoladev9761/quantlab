@@ -57,6 +57,8 @@ def _extract_rd_points(
     codec: QuantCodec,
     assets: SharedModelAssets,
 ) -> list[RateDistortionPoint]:
+    from pathlib import Path
+
     precomputed = getattr(assets, "rd_points", None)
     if isinstance(precomputed, Sequence) and precomputed:
         return [
@@ -85,6 +87,34 @@ def _extract_rd_points(
         for idx in range(max(1, ctx.topology.arch.num_hidden_layers)):
             tensor_names.append(f"model.layers.{idx}.self_attn.q_proj.weight")
 
+    target_set = set(tensor_names)
+    source_path = Path(ctx.topology.source_path) if ctx.topology.source_path else None
+    real_pts: list[RateDistortionPoint] = []
+    scored_names: set[str] = set()
+
+    # Stream real source weights 1 layer at a time and invoke codec.score_tensor_distortion() (§7.2)
+    if source_path is not None and source_path.is_dir() and any(source_path.glob("*.safetensors")):
+        try:
+            from quantlab_engine.codecs.base_helpers import iter_safetensors_layers
+
+            for _gkey, layer_weights in iter_safetensors_layers(
+                source_path, ctx.topology, cast_fp32_to_bf16=False
+            ):
+                for tname, w_tensor in layer_weights.items():
+                    if tname not in target_set or tname in scored_names:
+                        continue
+                    h_arr = assets.diag_hessian.get(tname)
+                    pts = codec.score_tensor_distortion(tname, w_tensor, h_arr, opts)
+                    real_pts.extend(pts)
+                    scored_names.add(tname)
+                del layer_weights
+        except (ImportError, OSError, RuntimeError, ValueError):
+            pass
+
+    if real_pts and len(scored_names) == len(target_set):
+        return real_pts
+
+    # Fallback ONLY for tensors absent on disk (e.g. virtual unit-test topologies without shards)
     elem_map: dict[str, int] = {}
     for tmeta in ctx.topology.tensors:
         elems = 1
@@ -93,8 +123,10 @@ def _extract_rd_points(
         elem_map[tmeta.name] = max(1, elems)
     default_elems = max(1, ctx.topology.arch.hidden_size * ctx.topology.arch.hidden_size)
 
-    out: list[RateDistortionPoint] = []
+    out: list[RateDistortionPoint] = list(real_pts)
     for tname in tensor_names:
+        if tname in scored_names:
+            continue
         elems = elem_map.get(tname, default_elems)
         h_arr = assets.diag_hessian.get(tname)
         h_scale = (

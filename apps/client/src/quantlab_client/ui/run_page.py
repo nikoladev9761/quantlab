@@ -106,6 +106,7 @@ class RunPage(QWidget):
     """Screen 8: Live Optimization Run matching quantlab_ui_mockup.html."""
 
     cancel_requested = Signal()
+    resume_requested = Signal()
     take_exam_again_clicked = Signal(dict)
     take_topic_exam_clicked = Signal(dict)
     skip_exam_clicked = Signal()
@@ -232,10 +233,13 @@ class RunPage(QWidget):
         self.cancel_btn = make_button("Cancel Run Safely", variant="danger", small=True)
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.clicked.connect(self.cancel_requested.emit)
+        self.resume_btn = make_button("Resume Interrupted Run", variant="primary", small=True)
+        self.resume_btn.setVisible(False)
+        self.resume_btn.clicked.connect(self.resume_requested.emit)
         self.jump_report_btn = make_button("View Report →", variant="primary")
         self.jump_report_btn.setEnabled(False)
         self.jump_report_btn.clicked.connect(self._on_view_report)
-        root.addWidget(ScreenActions(foot_note, [self.cancel_btn, self.jump_report_btn]))
+        root.addWidget(ScreenActions(foot_note, [self.cancel_btn, self.resume_btn, self.jump_report_btn]))
         # Hide Cancel button completely whenever no optimization job is actively running
         self.cancel_btn.hide()
         root.addStretch()
@@ -295,8 +299,33 @@ class RunPage(QWidget):
         )
         self.cancel_btn.setVisible(True)
         self.cancel_btn.setEnabled(True)
+        self.resume_btn.setVisible(False)
         self.jump_report_btn.setEnabled(False)
         self.post_exam_box.setVisible(False)
+
+    def on_exam_started(self, topics: Sequence[str], suite_mode: str) -> None:
+        t_str = ", ".join(topics) if topics else "selected topics"
+        self.stage_label.setText(f"Running Topic Exam ({suite_mode}): {t_str}…")
+        set_badge(self.eta_badge, f"Exam Running ({suite_mode})", "blue")
+        self.status_banner.set_banner(
+            "Model Topic Exam In Progress",
+            f"Evaluating {t_str} ({suite_mode} mode) in the worker container…",
+            tone="blue",
+            badge_text="Exam",
+        )
+
+    def on_worker_crashed(self, exit_code: int, stderr_tail: str = "") -> None:
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.setVisible(False)
+        self.resume_btn.setVisible(True)
+        set_badge(self.eta_badge, f"Worker Exited ({exit_code})", "red")
+        detail = f" ({stderr_tail[-180:]})" if stderr_tail else ""
+        self.status_banner.set_banner(
+            "Worker Container Exited Unexpectedly",
+            f"The Docker worker exited with code {exit_code}{detail}. Click Resume Interrupted Run to recover completed tracks and clean up unsealed staging files.",
+            tone="red",
+            badge_text="Interrupted",
+        )
 
     def on_stage_started(self, ev: StageStartedEvent) -> None:
         self.stage_label.setText(f"Running {ev.stage_id} ({ev.track_id})")
@@ -366,6 +395,7 @@ class RunPage(QWidget):
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.setVisible(False)
         status_up = ev.status.upper()
+        self.resume_btn.setVisible(status_up in ("CANCELLED", "PARTIAL", "FAILED"))
         self.progress_bar.setValue(100 if status_up == "COMPLETE" else self.progress_bar.value())
         self.stage_label.setText(f"Job {ev.job_id} finished: {ev.status} ({ev.elapsed_seconds:.1f}s)")
 

@@ -14,7 +14,7 @@ from typing import Any
 
 import psutil
 from PySide6.QtCore import QObject, Signal
-from quantlab_core.inspect import inspect_model_dir
+from quantlab_core.inspect import inspect_model_dir, is_hf_repo_id
 from quantlab_core.ir import ModelTopology, PersistenceProfile, PreflightVerdict
 from quantlab_core.protocol import (
     ArtifactSealedEvent,
@@ -40,6 +40,7 @@ from quantlab_core.protocol import (
 )
 from quantlab_core.requirements import VerdictPlanner
 
+from quantlab_client.services.hf_inspect import inspect_hf_repo_headers
 from quantlab_client.services.host_probe import (
     HostProbeReport,
     detect_wsl_vm_working_set_bytes,
@@ -55,17 +56,18 @@ class ModelInspectionOutcome:
     topology: ModelTopology
     host_report: HostProbeReport
     verdict: PreflightVerdict
+    hf_repo_id: str | None = None
 
 
 class AsyncModelInspector(QObject):
-    """Runs header-only safetensors inspection + 5D VerdictPlanner off the GUI thread."""
+    """Runs header-only safetensors inspection (local folder or HF Hub repo) + 5D VerdictPlanner off GUI thread."""
 
     finished = Signal(object)  # ModelInspectionOutcome
     failed = Signal(str)
 
     def inspect_async(
         self,
-        model_dir: Path,
+        model_source: Path | str,
         export_dir: Path,
         codecs: tuple[str, ...],
         *,
@@ -74,8 +76,19 @@ class AsyncModelInspector(QObject):
     ) -> None:
         def _run() -> None:
             try:
-                topo = inspect_model_dir(model_dir)
-                host_rep = probe_host_hardware(scratch_path=model_dir, export_path=export_dir)
+                raw_str = str(model_source).strip()
+                hf_repo: str | None = None
+                if is_hf_repo_id(raw_str):
+                    hf_repo = raw_str
+                    topo = inspect_hf_repo_headers(hf_repo)
+                    model_dir_ref = Path(hf_repo)
+                    scratch_ref = export_dir
+                else:
+                    model_dir_ref = Path(raw_str)
+                    topo = inspect_model_dir(model_dir_ref)
+                    scratch_ref = model_dir_ref
+
+                host_rep = probe_host_hardware(scratch_path=scratch_ref, export_path=export_dir)
                 verdict = VerdictPlanner().plan(
                     topo,
                     host_rep.hardware,
@@ -86,10 +99,11 @@ class AsyncModelInspector(QObject):
                 )
                 self.finished.emit(
                     ModelInspectionOutcome(
-                        model_dir=model_dir,
+                        model_dir=model_dir_ref,
                         topology=topo,
                         host_report=host_rep,
                         verdict=verdict,
+                        hf_repo_id=hf_repo,
                     )
                 )
             except Exception as exc:  # noqa: BLE001 - UI isolation boundary reports unexpected inspect error
@@ -137,7 +151,7 @@ class WorkerLauncher(QObject):
             return ""
         return os.path.normcase(os.path.abspath(str(p)))
 
-    def paths_match(self, source_dir: Path, export_dir: Path) -> bool:
+    def paths_match(self, source_dir: Path | None, export_dir: Path) -> bool:
         """Return True iff the running worker's bind mounts match normalized (source_dir, export_dir) (F-07)."""
         return (
             self._norm_path(self._source_dir) == self._norm_path(source_dir)
@@ -165,7 +179,7 @@ class WorkerLauncher(QObject):
             self._pending_lines.clear()
 
         self._export_dir = export_dir
-        self._source_dir = source_dir if source_dir is not None else scratch_dir
+        self._source_dir = source_dir
         self._scratch_dir = scratch_dir or export_dir
         self._host_status_interval_s = max(0.2, float(host_status_interval_s))
         self._stop_hb.clear()

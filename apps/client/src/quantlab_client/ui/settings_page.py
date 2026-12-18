@@ -198,15 +198,11 @@ class _AboutPanel(QWidget):
         self.refresh_notes_btn.setText("Refresh")
 
         if isinstance(note, LatestCommitNote):
-            ver_display = note.latest_version or f"v{APP_VERSION}"
-            ver_clean = ver_display.lstrip("v")
-            self._display_version = ver_clean
-            set_badge(self.ver_badge, f"v{ver_clean}", "blue")
-            self.update_note.setText(
-                f"You are running <b>QuantLab v{ver_clean}</b>. Click to check if a newer signed release is available."
-            )
+            # Never overwrite local APP_VERSION with remote GitHub tag (Section 2.6);
+            # keep local build version in ver_badge and update_note, show remote tag only in What's New.
+            remote_ver = (note.latest_version or f"v{APP_VERSION}").lstrip("v")
             if self.notes_card.title_lbl is not None:
-                self.notes_card.title_lbl.setText(f"What's New in v{ver_clean}")
+                self.notes_card.title_lbl.setText(f"What's New in v{remote_ver}")
             meta_parts = [p for p in (note.date, note.sha_short) if p]
             set_badge(
                 self.commit_meta_badge,
@@ -220,7 +216,7 @@ class _AboutPanel(QWidget):
             else:
                 self.commit_desc_lbl.setText("No additional commit description.")
                 self.commit_desc_lbl.show()
-            self.github_version_fetched.emit(ver_clean)
+            self.github_version_fetched.emit(remote_ver)
         else:
             set_badge(self.commit_meta_badge, "Offline", "muted")
             self.commit_caption_lbl.setText(f"QuantLab v{APP_VERSION} ({PUBLIC_GITHUB_OWNER}/{PUBLIC_GITHUB_REPO})")
@@ -239,6 +235,8 @@ class SettingsPage(QWidget):
     update_now_requested = Signal()
     key_state_changed = Signal(str, str)
     export_dir_changed = Signal(str)
+    cache_dir_changed = Signal(str)
+    open_wizard_requested = Signal()
     github_version_fetched = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -263,6 +261,9 @@ class SettingsPage(QWidget):
         sub_row.addWidget(self.tab_env_btn)
         sub_row.addWidget(self.tab_about_btn)
         sub_row.addStretch()
+        self.open_wizard_btn = make_button("Setup Wizard…", small=True)
+        self.open_wizard_btn.clicked.connect(self.open_wizard_requested.emit)
+        sub_row.addWidget(self.open_wizard_btn)
         root.addLayout(sub_row)
 
         self.sub_stack = QStackedWidget()
@@ -281,6 +282,7 @@ class SettingsPage(QWidget):
         self.env_panel.back_clicked.connect(lambda: self.select_tab("api_key"))
         self.env_panel.next_clicked.connect(self.back_to_model_requested.emit)
         self.env_panel.export_dir_changed.connect(self.export_dir_changed.emit)
+        self.env_panel.cache_dir_changed.connect(self.cache_dir_changed.emit)
         self.about_panel.back_to_env_clicked.connect(lambda: self.select_tab("environment"))
         self.about_panel.back_to_model_clicked.connect(self.back_to_model_requested.emit)
         self.about_panel.check_updates_clicked.connect(self.check_updates_requested.emit)

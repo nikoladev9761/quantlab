@@ -141,13 +141,246 @@ def _quantize_grouped_4bit(
     return q.reshape(out_f, in_f), scale.squeeze(-1), zp.squeeze(-1).to(torch.int32), w_hat
 
 
+_AWQ_SLAB_ALPHA_GRID: tuple[float, ...] = (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)
+_AWQ_FALLBACK_ALPHA_GRID: tuple[float, ...] = (0.0, 0.25, 0.5, 0.75)
+_AWQ_MAX_SLAB_SEQS = 16
+_AWQ_MAX_ACT_TOKENS = 512
+
+
+def _subsample_activation_rows(x_2d: Any, max_rows: int = _AWQ_MAX_ACT_TOKENS) -> Any:
+    """Deterministically subsample token rows from [T, in_f] to at most max_rows."""
+    import torch
+
+    n_rows = int(x_2d.shape[0])
+    if n_rows <= max_rows:
+        return x_2d
+    idx = torch.linspace(0, n_rows - 1, steps=max_rows, device=x_2d.device).long()
+    return x_2d.index_select(0, idx)
+
+
+class _AWQActivationSlabRunner:
+    """Streams 1 decoder layer at a time against a ping-pong ActivationSlab (§3.4)."""
+
+    def __init__(
+        self,
+        model_dir: Path,
+        topo: ModelTopology,
+        calib_token_ids: list[list[int]],
+        *,
+        device: Any,
+        max_seqs: int = _AWQ_MAX_SLAB_SEQS,
+        max_act_tokens: int = _AWQ_MAX_ACT_TOKENS,
+    ) -> None:
+        import torch
+        from transformers import AutoConfig, AutoModelForCausalLM
+
+        from quantlab_engine.profiler.activation_slab import (
+            MAX_SLAB_BYTES,
+            ActivationSlab,
+            compute_max_slab_sequences,
+        )
+        from quantlab_engine.profiler.unified_profiler import _resolve_language_backbone
+
+        self.device = device
+        self.work_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+        self.max_act_tokens = max(16, int(max_act_tokens))
+        self.enabled = False
+        self.layers: Any = None
+        self.rotary_emb: Any = None
+        self.layer_prefix_base: str = "model.layers."
+        self.slab: Any = None
+        self.id_batches: list[Any] = []
+        self.mask_batches: list[Any] = []
+
+        if not calib_token_ids or not (model_dir / "config.json").is_file():
+            return
+
+        # Trim/pad calibration token rows to uniform rectangular [N, seq_len]
+        raw_rows = [list(map(int, r[:512])) for r in calib_token_ids if r]
+        if not raw_rows:
+            return
+        seq_len = max(1, min(512, max(len(r) for r in raw_rows)))
+        elem_bytes = 2 if self.work_dtype in (torch.bfloat16, torch.float16) else 4
+        max_fit = compute_max_slab_sequences(
+            seq_len,
+            max(1, int(topo.arch.hidden_size)),
+            elem_bytes=elem_bytes,
+            max_bytes=MAX_SLAB_BYTES,
+            max_cap=max_seqs,
+        )
+        rows = raw_rows[:max_fit]
+        padded_ids: list[list[int]] = []
+        padded_mask: list[list[int]] = []
+        for r in rows:
+            if len(r) < seq_len:
+                pad_n = seq_len - len(r)
+                padded_ids.append(r + [0] * pad_n)
+                padded_mask.append([1] * len(r) + [0] * pad_n)
+            else:
+                padded_ids.append(r[:seq_len])
+                padded_mask.append([1] * seq_len)
+
+        cfg = AutoConfig.from_pretrained(str(model_dir), local_files_only=True)
+        with torch.device("meta"):
+            meta_model = AutoModelForCausalLM.from_config(cfg, attn_implementation="eager")
+        core_model, layers, _norm_mod, _lm_head, layer_prefix_base = _resolve_language_backbone(
+            meta_model
+        )
+        rotary_emb = None
+        if hasattr(core_model, "rotary_emb"):
+            rotary_cls = type(core_model.rotary_emb)
+            text_cfg = getattr(cfg, "text_config", cfg)
+            rotary_emb = rotary_cls(config=text_cfg).to(device)
+
+        micro_bs = 4 if device.type == "cuda" else 2
+        ids_t = torch.tensor(padded_ids, dtype=torch.long)
+        mask_t = torch.tensor(padded_mask, dtype=torch.long)
+        self.id_batches = [
+            ids_t[i : i + micro_bs] for i in range(0, int(ids_t.shape[0]), micro_bs)
+        ]
+        self.mask_batches = [
+            mask_t[i : i + micro_bs] for i in range(0, int(mask_t.shape[0]), micro_bs)
+        ]
+        self.layers = layers
+        self.rotary_emb = rotary_emb
+        self.layer_prefix_base = layer_prefix_base
+        self.slab = ActivationSlab(micro_batch_size=micro_bs, max_bytes=MAX_SLAB_BYTES)
+        self.enabled = True
+
+    def on_embed(self, weights: Mapping[str, Any]) -> None:
+        if not self.enabled:
+            return
+        import torch
+
+        emb_w = weights.get("model.embed_tokens.weight")
+        if emb_w is None:
+            emb_w = next(
+                (v for k, v in weights.items() if "embed_tokens.weight" in k),
+                next(iter(weights.values()), None),
+            )
+        if emb_w is None:
+            return
+        with torch.inference_mode():
+            emb_gpu = emb_w.to(device=self.device, dtype=self.work_dtype)
+            self.slab.set_batches(
+                [torch.nn.functional.embedding(b.to(self.device), emb_gpu) for b in self.id_batches]
+            )
+            del emb_gpu
+
+    def run_layer_and_capture(
+        self,
+        layer_idx: int,
+        weights: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Run one decoder layer against the ping-pong slab and return per-linear input activations."""
+        if not self.enabled or self.slab is None or len(self.slab) == 0:
+            return {}
+        if layer_idx < 0 or layer_idx >= len(self.layers):
+            return {}
+
+        import torch
+        from torch import nn
+
+        from quantlab_engine.profiler.unified_profiler import _make_causal_mask, _strip_prefix
+
+        layer_mod = self.layers[layer_idx]
+        prefix = f"{self.layer_prefix_base}{layer_idx}."
+        for wk in weights:
+            idx_pos = wk.find(f"layers.{layer_idx}.")
+            if idx_pos >= 0:
+                prefix = wk[: idx_pos + len(f"layers.{layer_idx}.")]
+                break
+            h_pos = wk.find(f".h.{layer_idx}.")
+            if h_pos >= 0:
+                prefix = wk[: h_pos + len(f".h.{layer_idx}.")]
+                break
+
+        captured_chunks: dict[str, list[Any]] = {}
+        active_valid_mask: list[Any] = [None]
+        handles = []
+        n_batches = max(1, len(self.slab))
+        per_batch_cap = max(16, (self.max_act_tokens + n_batches - 1) // n_batches)
+
+        def _make_hook(proj_full_name: str):
+            def _hook(_mod: Any, inp: tuple[Any, ...], _out: Any) -> None:
+                if not inp or not torch.is_tensor(inp[0]):
+                    return
+                x = inp[0].detach().reshape(-1, inp[0].shape[-1])
+                vm = active_valid_mask[0]
+                if vm is not None and int(vm.numel()) == int(x.shape[0]):
+                    x = x[vm]
+                if int(x.shape[0]) == 0:
+                    return
+                x_sub = _subsample_activation_rows(x, max_rows=per_batch_cap)
+                captured_chunks.setdefault(proj_full_name, []).append(
+                    x_sub.to(device="cpu", dtype=torch.float16)
+                )
+
+            return _hook
+
+        sub_sd = _strip_prefix(dict(weights), prefix)
+        try:
+            with torch.inference_mode():
+                layer_mod.to_empty(device=self.device)
+                layer_mod.load_state_dict(sub_sd, strict=False, assign=True)
+                layer_mod.to(device=self.device, dtype=self.work_dtype)
+                layer_mod.eval()
+
+                for sub_name, sub_mod in layer_mod.named_modules():
+                    if isinstance(sub_mod, nn.Linear):
+                        full_name = f"{prefix}{sub_name}.weight"
+                        if is_awq_quantizable_tensor(full_name):
+                            handles.append(sub_mod.register_forward_hook(_make_hook(full_name)))
+
+                for b_idx in range(len(self.slab)):
+                    batch_cpu = self.slab.get_batch(b_idx)
+                    mask_cpu = self.mask_batches[b_idx]
+                    bs, sl, _ = batch_cpu.shape
+                    hs = batch_cpu.to(device=self.device, dtype=self.work_dtype)
+                    pos_ids = torch.arange(sl, device=self.device).unsqueeze(0).expand(bs, sl)
+                    cmask = _make_causal_mask(
+                        bs, sl, self.work_dtype, self.device, attention_mask=mask_cpu
+                    )
+                    pos_emb = self.rotary_emb(hs, pos_ids) if self.rotary_emb is not None else None
+                    active_valid_mask[0] = (mask_cpu.to(self.device) != 0).reshape(-1)
+                    out = layer_mod(
+                        hs,
+                        attention_mask=cmask,
+                        position_ids=pos_ids,
+                        position_embeddings=pos_emb,
+                    )
+                    if isinstance(out, tuple):
+                        out = out[0]
+                    self.slab.replace_batch(b_idx, out)
+        finally:
+            active_valid_mask[0] = None
+            for h in handles:
+                h.remove()
+            layer_mod.to("meta")
+            del sub_sd
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
+
+        activations: dict[str, Any] = {}
+        for name, chunks in captured_chunks.items():
+            cat = torch.cat(chunks, dim=0)
+            activations[name] = _subsample_activation_rows(cat, max_rows=self.max_act_tokens)
+        return activations
+
+    def close(self) -> None:
+        if self.slab is not None:
+            self.slab.clear()
+        self.enabled = False
+
+
 def _search_coupled_awq_scale(
     group_items: list[tuple[str, Any, TensorQuantOption]],
     assets: SharedModelAssets,
     *,
     device: Any,
+    layer_activations: Mapping[str, Any] | None = None,
 ) -> np.ndarray:
-    """Search one shared AWQ salience exponent alpha in {0.0, 0.25, 0.5, 0.75} for a coupled group."""
+    """Search one shared AWQ salience exponent minimizing true layer forward MSE on activation slabs (§3.4)."""
     import torch
 
     assert group_items
@@ -160,15 +393,33 @@ def _search_coupled_awq_scale(
     if all(round(opt.bits_per_weight) >= 8 for _, _, opt in group_items):
         return np.ones((in_f,), dtype=np.float32)
 
+    # Check whether true ping-pong activation slab tensors are available for this coupled group.
+    shared_x: Any | None = None
+    if layer_activations:
+        for name, _, _ in group_items:
+            cand_x = layer_activations.get(name)
+            if cand_x is not None and int(cand_x.shape[-1]) == in_f and int(cand_x.shape[0]) > 0:
+                shared_x = cand_x.detach().to(device=device, dtype=torch.float32)
+                break
+
     s_accum = torch.zeros((in_f,), dtype=torch.float32, device=device)
     s_count = 0
-    prepared: list[tuple[Any, Any, int]] = []
+    prepared: list[tuple[Any, Any, int, Any | None]] = []
     for name, weight, opt in group_items:
         w = weight.detach().to(device=device, dtype=torch.float32)
         if w.ndim != 2:
             w = w.reshape(w.shape[0], -1)
         if int(w.shape[1]) != in_f:
             return np.ones((in_f,), dtype=np.float32)
+
+        x_item: Any | None = None
+        if layer_activations and name in layer_activations:
+            raw_x = layer_activations[name]
+            if raw_x is not None and int(raw_x.shape[-1]) == in_f and int(raw_x.shape[0]) > 0:
+                x_item = raw_x.detach().to(device=device, dtype=torch.float32)
+        if x_item is None:
+            x_item = shared_x
+
         h_arr = assets.diag_hessian.get(name)
         act_arr = assets.act_abs_max.get(name)
         if h_arr is not None:
@@ -177,7 +428,11 @@ def _search_coupled_awq_scale(
             h_vec = torch.ones(in_f, dtype=torch.float32, device=device)
         if h_vec.shape[0] != in_f:
             h_vec = torch.ones(in_f, dtype=torch.float32, device=device)
-        if act_arr is not None and len(act_arr) == in_f:
+
+        if x_item is not None:
+            # True AWQ channel salience: per-channel mean absolute activation from real slab
+            s_i = x_item.abs().mean(dim=0).clamp(min=1e-4)
+        elif act_arr is not None and len(act_arr) == in_f:
             s_i = torch.as_tensor(act_arr, dtype=torch.float32, device=device).clamp(min=1e-4)
         else:
             s_i = torch.sqrt(h_vec).clamp(min=1e-4)
@@ -185,21 +440,28 @@ def _search_coupled_awq_scale(
         s_accum += s_i
         s_count += 1
         eff_gs = opt.group_size or 128
-        prepared.append((w, h_vec, eff_gs))
+        prepared.append((w, h_vec, eff_gs, x_item))
 
     s_base = (s_accum / max(1, s_count)).clamp(min=0.1, max=10.0)
+    use_act_mse = any(x_item is not None for _, _, _, x_item in prepared)
+    alpha_grid = _AWQ_SLAB_ALPHA_GRID if use_act_mse else _AWQ_FALLBACK_ALPHA_GRID
     best_err = float("inf")
     best_s: Any = None
     with torch.inference_mode():
-        for alpha in (0.0, 0.25, 0.5, 0.75):
+        for alpha in alpha_grid:
             awq_s = torch.pow(s_base, alpha).clamp(min=0.1, max=10.0)
             total_err = 0.0
-            for w, h_vec, eff_gs in prepared:
+            for w, h_vec, eff_gs, x_item in prepared:
                 w_scaled = w * awq_s.unsqueeze(0)
                 _, _, _, w_hat = _quantize_grouped_4bit(w_scaled, eff_gs)
                 deq = w_hat / awq_s.unsqueeze(0)
                 diff = w - deq
-                total_err += float(((diff * diff) * h_vec.unsqueeze(0)).sum().item())
+                if x_item is not None:
+                    # Exact layer forward output MSE: || X @ (W - W_hat)^T ||_F^2 / T
+                    out_diff = torch.nn.functional.linear(x_item, diff)
+                    total_err += float((out_diff * out_diff).mean().item())
+                else:
+                    total_err += float(((diff * diff) * h_vec.unsqueeze(0)).sum().item())
             if total_err < best_err:
                 best_err = total_err
                 best_s = awq_s
@@ -350,6 +612,7 @@ def prepare_folded_awq_layer(
     *,
     learned: dict[str, CachedAWQTensorParams],
     tensor_options: Mapping[str, TensorQuantOption] | None = None,
+    layer_activations: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute coupled AWQ scales and fold inverse 1/s into upstream weights per layer (F-01)."""
     import torch
@@ -381,7 +644,12 @@ def prepare_folded_awq_layer(
             and v_w_name in mod_w
             and mod_w[v_w_name].shape[0] == mod_w[o_w_name].shape[1]
         ):
-            s_o = _search_coupled_awq_scale([(o_w_name, mod_w[o_w_name], _opt(o_w_name))], assets, device=device)
+            s_o = _search_coupled_awq_scale(
+                [(o_w_name, mod_w[o_w_name], _opt(o_w_name))],
+                assets,
+                device=device,
+                layer_activations=layer_activations,
+            )
         else:
             s_o = np.ones((int(mod_w[o_w_name].shape[1]),), dtype=np.float32)
 
@@ -416,7 +684,10 @@ def prepare_folded_awq_layer(
             s_down = learned[down_w_name].awq_scale
         elif up_w_name in mod_w and mod_w[up_w_name].shape[0] == mod_w[down_w_name].shape[1]:
             s_down = _search_coupled_awq_scale(
-                [(down_w_name, mod_w[down_w_name], _opt(down_w_name))], assets, device=device
+                [(down_w_name, mod_w[down_w_name], _opt(down_w_name))],
+                assets,
+                device=device,
+                layer_activations=layer_activations,
             )
         else:
             s_down = np.ones((int(mod_w[down_w_name].shape[1]),), dtype=np.float32)
@@ -442,7 +713,10 @@ def prepare_folded_awq_layer(
             s_qkv = learned[qkv_present[0]].awq_scale
         elif in_norm_w in mod_w and mod_w[in_norm_w].shape[0] == mod_w[qkv_present[0]].shape[1]:
             s_qkv = _search_coupled_awq_scale(
-                [(n, mod_w[n], _opt(n)) for n in qkv_present], assets, device=device
+                [(n, mod_w[n], _opt(n)) for n in qkv_present],
+                assets,
+                device=device,
+                layer_activations=layer_activations,
             )
         else:
             s_qkv = np.ones((int(mod_w[qkv_present[0]].shape[1]),), dtype=np.float32)
@@ -469,7 +743,10 @@ def prepare_folded_awq_layer(
             s_mlp = learned[mlp_present[0]].awq_scale
         elif post_norm_w in mod_w and mod_w[post_norm_w].shape[0] == mod_w[mlp_present[0]].shape[1]:
             s_mlp = _search_coupled_awq_scale(
-                [(n, mod_w[n], _opt(n)) for n in mlp_present], assets, device=device
+                [(n, mod_w[n], _opt(n)) for n in mlp_present],
+                assets,
+                device=device,
+                layer_activations=layer_activations,
             )
         else:
             s_mlp = np.ones((int(mod_w[mlp_present[0]].shape[1]),), dtype=np.float32)
@@ -583,62 +860,89 @@ def run_layerwise_awq(
         copy_model_non_weight_files(model_dir, out_dir)
         writer = ShardedSafetensorsWriter(out_dir, max_shard_bytes=MAX_SHARD_BYTES)
 
-    for _gkey, weights in iter_safetensors_layers(model_dir, topo, cast_fp32_to_bf16=True):
-        folded_weights = prepare_folded_awq_layer(
-            weights,
-            topo,
-            option,
-            assets,
-            learned=learned,
-            tensor_options=tensor_options,
-        )
-        for name, tensor in folded_weights.items():
-            if is_awq_quantizable_tensor(name):
-                params = learned[name]
-                packed, w_scale, w_zp, _ = apply_cached_awq_quant_dequant(
-                    tensor, params, unscale_on_dequant=False
-                )
-                base_name = name[: -len(".weight")]
-                p_key = f"{base_name}.weight_packed"
-                s_key = f"{base_name}.weight_scale"
-                z_key = f"{base_name}.weight_zero_point"
-                sh_key = f"{base_name}.weight_shape"
-                shape_t = torch.tensor(list(tensor.shape), dtype=torch.int64)
+    slab_runner: _AWQActivationSlabRunner | None = None
+    if cached_params is None and assets.calib_token_ids:
+        try:
+            dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+            slab_runner = _AWQActivationSlabRunner(
+                model_dir, topo, assets.calib_token_ids, device=dev
+            )
+            if not slab_runner.enabled:
+                slab_runner = None
+        except (OSError, RuntimeError, ValueError, KeyError, AttributeError):
+            slab_runner = None
 
-                p_dig = tensor_sha256(packed)
-                if expected_digests is not None and expected_digests.get(p_key) != p_dig:
-                    raise GateIntegrityError(
-                        f"AWQ compressed tensor digest mismatch for '{p_key}': "
-                        f"expected {str(expected_digests.get(p_key))[:16]}, got {p_dig[:16]}"
+    try:
+        for gkey, weights in iter_safetensors_layers(model_dir, topo, cast_fp32_to_bf16=True):
+            layer_acts: dict[str, Any] | None = None
+            if slab_runner is not None:
+                if gkey == "embed":
+                    slab_runner.on_embed(weights)
+                elif gkey.startswith("layer."):
+                    layer_idx = int(gkey.split(".", 1)[1])
+                    layer_acts = slab_runner.run_layer_and_capture(layer_idx, weights)
+
+            folded_weights = prepare_folded_awq_layer(
+                weights,
+                topo,
+                option,
+                assets,
+                learned=learned,
+                tensor_options=tensor_options,
+                layer_activations=layer_acts,
+            )
+            for name, tensor in folded_weights.items():
+                if is_awq_quantizable_tensor(name):
+                    params = learned[name]
+                    packed, w_scale, w_zp, _ = apply_cached_awq_quant_dequant(
+                        tensor, params, unscale_on_dequant=False
                     )
-                digests[p_key] = p_dig
-                digests[s_key] = tensor_sha256(w_scale)
-                digests[sh_key] = tensor_sha256(shape_t)
+                    base_name = name[: -len(".weight")]
+                    p_key = f"{base_name}.weight_packed"
+                    s_key = f"{base_name}.weight_scale"
+                    z_key = f"{base_name}.weight_zero_point"
+                    sh_key = f"{base_name}.weight_shape"
+                    shape_t = torch.tensor(list(tensor.shape), dtype=torch.int64)
 
-                emit_items: list[tuple[str, Any]] = [
-                    (p_key, packed),
-                    (s_key, w_scale),
-                    (sh_key, shape_t),
-                ]
-                if w_zp is not None:
-                    digests[z_key] = tensor_sha256(w_zp)
-                    emit_items.append((z_key, w_zp))
+                    p_dig = tensor_sha256(packed)
+                    if expected_digests is not None and expected_digests.get(p_key) != p_dig:
+                        raise GateIntegrityError(
+                            f"AWQ compressed tensor digest mismatch for '{p_key}': "
+                            f"expected {str(expected_digests.get(p_key))[:16]}, got {p_dig[:16]}"
+                        )
+                    digests[p_key] = p_dig
+                    digests[s_key] = tensor_sha256(w_scale)
+                    digests[sh_key] = tensor_sha256(shape_t)
 
-                if writer is not None:
-                    for k, v in emit_items:
-                        writer.add_tensor(k, v)
-            else:
-                t_cpu = tensor.detach().cpu().contiguous()
-                t_dig = tensor_sha256(t_cpu)
-                if expected_digests is not None and expected_digests.get(name) != t_dig:
-                    raise GateIntegrityError(f"AWQ non-quantized tensor digest mismatch for '{name}'")
-                digests[name] = t_dig
-                if writer is not None:
-                    writer.add_tensor(name, t_cpu)
+                    emit_items: list[tuple[str, Any]] = [
+                        (p_key, packed),
+                        (s_key, w_scale),
+                        (sh_key, shape_t),
+                    ]
+                    if w_zp is not None:
+                        digests[z_key] = tensor_sha256(w_zp)
+                        emit_items.append((z_key, w_zp))
 
-        del weights, folded_weights
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+                    if writer is not None:
+                        for k, v in emit_items:
+                            writer.add_tensor(k, v)
+                else:
+                    t_cpu = tensor.detach().cpu().contiguous()
+                    t_dig = tensor_sha256(t_cpu)
+                    if expected_digests is not None and expected_digests.get(name) != t_dig:
+                        raise GateIntegrityError(
+                            f"AWQ non-quantized tensor digest mismatch for '{name}'"
+                        )
+                    digests[name] = t_dig
+                    if writer is not None:
+                        writer.add_tensor(name, t_cpu)
+
+            del weights, folded_weights, layer_acts
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    finally:
+        if slab_runner is not None:
+            slab_runner.close()
 
     if out_dir is not None and writer is not None:
         writer.finalize()

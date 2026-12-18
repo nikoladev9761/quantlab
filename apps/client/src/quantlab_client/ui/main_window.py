@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from quantlab_core.ir import PersistenceProfile
 from quantlab_core.ir.exam import (
     TOPIC_LABELS,
     ExamReportCard,
@@ -35,12 +36,18 @@ from quantlab_core.ir.exam import (
 )
 from quantlab_core.protocol import (
     ExamFinishedEvent,
+    ExamStartedEvent,
+    HelloAckEvent,
     JobFinishedEvent,
     RunExamRequest,
     StartJobRequest,
 )
+from quantlab_core.requirements import GeometryProbeResult, VerdictPlanner
 
-from quantlab_client.services.docker_env import build_docker_serve_cmd
+from quantlab_client.services.docker_env import (
+    build_docker_serve_cmd,
+    run_geometry_probe_in_docker,
+)
 from quantlab_client.services.job_store import JobStore, StoredJobRecord
 from quantlab_client.services.key_client import load_api_key
 from quantlab_client.services.update_client import (
@@ -107,6 +114,7 @@ class MainWindow(QMainWindow):
     """Top-level QuantLab v2.5 Desktop window matching quantlab_ui_mockup.html."""
 
     _update_check_done = Signal(object, bool)  # UpdateCheckResult, open_dialog_when_done
+    _live_probe_done = Signal(bool, object)  # ok, dict | str
 
     def __init__(
         self,
@@ -148,6 +156,11 @@ class MainWindow(QMainWindow):
         self._pending_exam_req_id: str | None = None
         self._active_user_topics: tuple[str, ...] = ()
         self._wizard_env_probed = False
+        self._cache_dir: Path = Path.home() / "QuantLab" / "data"
+        self._worker_hello_ack: HelloAckEvent | None = None
+        self._worker_stderr_tail: list[str] = []
+        self._active_exam_running = False
+        self._live_probe_running = False
 
         # Root layout: Top Titlebar | (Left Nav + Scrollable Content Stack) | Bottom Statusbar
         central = QWidget()
@@ -415,6 +428,7 @@ class MainWindow(QMainWindow):
         self.wizard_env_page.back_clicked.connect(lambda: self._navigate("wizard_key"))
         self.wizard_env_page.next_clicked.connect(self._finish_onboarding)
         self.wizard_env_page.export_dir_changed.connect(self._sync_export_dir)
+        self.wizard_env_page.cache_dir_changed.connect(self._sync_cache_dir)
 
         # Select Model page
         self.model_page.inspection_ready.connect(self._on_inspection_ready)
@@ -427,6 +441,7 @@ class MainWindow(QMainWindow):
         self.preflight_page.back_to_model_clicked.connect(lambda: self._navigate("model_select"))
         self.preflight_page.continue_clicked.connect(self._on_preflight_continue)
         self.preflight_page.switch_to_cloud_clicked.connect(self._on_switch_to_cloud)
+        self.preflight_page.run_live_probe_requested.connect(self._on_run_live_probe)
 
         # Model Exam & Scorecard
         self.topic_widget.cancel_requested.connect(self._on_topic_cancel)
@@ -436,6 +451,7 @@ class MainWindow(QMainWindow):
 
         # Live Run page
         self.run_page.cancel_requested.connect(self._on_cancel_active_job)
+        self.run_page.resume_requested.connect(self._on_resume_current_job)
         self.run_page.take_exam_again_clicked.connect(self._on_take_exam_again)
         self.run_page.take_topic_exam_clicked.connect(self._on_take_topic_exam_no_baseline)
         self.run_page.skip_exam_clicked.connect(lambda: self._navigate("model_select"))
@@ -452,30 +468,44 @@ class MainWindow(QMainWindow):
         # Statistics & Settings
         self.statistics_page.manage_key_clicked.connect(self._open_settings_key)
         self.statistics_page.select_model_clicked.connect(lambda: self._navigate("model_select"))
+        self.statistics_page.resume_job_requested.connect(self._on_resume_job)
         self.settings_page.key_state_changed.connect(self._on_key_state_changed)
         self.settings_page.view_statistics_requested.connect(lambda: self._navigate("statistics"))
         self.settings_page.back_to_model_requested.connect(lambda: self._navigate("model_select"))
         self.settings_page.check_updates_requested.connect(self._on_open_updater)
         self.settings_page.update_now_requested.connect(self._on_open_updater)
         self.settings_page.export_dir_changed.connect(self._sync_export_dir)
+        self.settings_page.cache_dir_changed.connect(self._sync_cache_dir)
+        self.settings_page.open_wizard_requested.connect(self._open_wizard)
         self._update_check_done.connect(self._on_update_check_done)
+        self._live_probe_done.connect(self._on_live_probe_done)
 
         # WorkerLauncher signals
+        self.launcher.hello_ack_received.connect(self._on_hello_ack)
         self.launcher.stage_started.connect(self.run_page.on_stage_started)
         self.launcher.stage_progress.connect(self.run_page.on_stage_progress)
         self.launcher.stage_finished.connect(self.run_page.on_stage_finished)
         self.launcher.host_status_received.connect(self.run_page.on_host_status)
         self.launcher.candidate_result.connect(self.run_page.on_candidate_result)
         self.launcher.artifact_sealed.connect(self.run_page.on_artifact_sealed)
+        self.launcher.exam_started.connect(self._on_exam_started)
         self.launcher.exam_finished.connect(self._on_exam_finished)
         self.launcher.job_finished.connect(self._on_job_finished)
         self.launcher.error_received.connect(self._on_worker_error)
+        self.launcher.stderr_line_received.connect(self._on_worker_stderr)
+        self.launcher.process_exited.connect(self._on_worker_process_exited)
 
     def _sync_export_dir(self, path_str: str) -> None:
         if path_str:
             self.model_page.export_path_edit.setText(path_str)
             self.wizard_env_page.set_export_dir(path_str)
             self.settings_page.env_panel.set_export_dir(path_str)
+
+    def _sync_cache_dir(self, path_str: str) -> None:
+        if path_str:
+            self._cache_dir = Path(path_str)
+            self.wizard_env_page.set_cache_dir(path_str)
+            self.settings_page.env_panel.set_cache_dir(path_str)
 
     def _finish_onboarding(self) -> None:
         self.job_store.mark_setup_completed()
@@ -692,19 +722,93 @@ class MainWindow(QMainWindow):
             else:
                 self._on_take_topic_exam_no_baseline(dlg.selected_artifact)
 
-    def _ensure_worker_running(self, source_dir: Path, export_dir: Path) -> None:
+    def _on_run_live_probe(self) -> None:
+        if self._active_outcome is None or self._live_probe_running:
+            return
+        self._live_probe_running = True
+        self.preflight_page.set_probe_running(True, "15s probe: measuring live GPU & PCIe throughput…")
+        outcome = self._active_outcome
+        extended = (
+            self.model_page.suite_combo.currentText() == "extended-v2"
+            or "math_logic" in self._active_user_topics
+        )
+
+        def _bg() -> None:
+            ok, payload = run_geometry_probe_in_docker(
+                source_dir=None if outcome.hf_repo_id else outcome.model_dir,
+                hf_repo_id=outcome.hf_repo_id,
+                extended=extended,
+            )
+            self._live_probe_done.emit(ok, payload)
+
+        threading.Thread(target=_bg, daemon=True, name="ql-live-probe").start()
+
+    def _on_live_probe_done(self, ok: bool, payload: object) -> None:
+        self._live_probe_running = False
+        if not ok or not isinstance(payload, dict) or self._active_outcome is None:
+            err_txt = str(payload)[:120] if not ok else "invalid probe response"
+            self.preflight_page.set_probe_running(False, f"15s probe failed: {err_txt}")
+            return
+        try:
+            probe_res = GeometryProbeResult(
+                gpu_uuid=str(payload.get("gpu_uuid", "")),
+                image_digest=str(payload.get("image_digest", "local")),
+                hidden_size=int(payload.get("hidden_size", self._active_outcome.topology.arch.hidden_size)),
+                intermediate_size=int(payload.get("intermediate_size", self._active_outcome.topology.arch.intermediate_size)),
+                vocab_size=int(payload.get("vocab_size", self._active_outcome.topology.arch.vocab_size)),
+                offloaded_bytes=int(payload.get("offloaded_bytes", 0)),
+                f_eff_tflops=float(payload["f_eff_tflops"]),
+                b_vram_gbps=float(payload["b_vram_gbps"]),
+                b_h2d_gbps=float(payload["b_h2d_gbps"]),
+                alpha_ov=float(payload.get("alpha_ov", 0.80)),
+                decode_step_s=(
+                    float(payload["decode_step_s"])
+                    if payload.get("decode_step_s") is not None
+                    else None
+                ),
+                probe_duration_s=float(payload.get("probe_duration_s", 0.0)),
+                cached=bool(payload.get("cached", False)),
+                extended_probed=bool(payload.get("extended_probed", False)),
+            )
+            new_verdict = VerdictPlanner().plan(
+                self._active_outcome.topology,
+                self._active_outcome.host_report.hardware,
+                self.model_page.selected_codecs(),
+                persistence=PersistenceProfile.SSD_ENDURANCE,
+                suite=self.model_page.suite_combo.currentText(),
+                user_topics=self._active_user_topics,
+                probe=probe_res,
+            )
+            updated = ModelInspectionOutcome(
+                model_dir=self._active_outcome.model_dir,
+                topology=self._active_outcome.topology,
+                host_report=self._active_outcome.host_report,
+                verdict=new_verdict,
+                hf_repo_id=self._active_outcome.hf_repo_id,
+            )
+            self._active_outcome = updated
+            self.preflight_page.set_verdict(new_verdict, outcome=updated)
+            self.preflight_page.set_probe_running(
+                False,
+                f"15s probe: live ({probe_res.f_eff_tflops:.1f} TFLOPS, {probe_res.b_h2d_gbps:.1f} GB/s H2D)",
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            self.preflight_page.set_probe_running(False, f"15s probe parse error: {exc}")
+
+    def _ensure_worker_running(self, source_dir: Path | None, export_dir: Path) -> None:
         if self.launcher.is_running:
             if self.launcher.paths_match(source_dir, export_dir):
                 return
             # F-07: Restart Docker worker cleanly whenever /source or /export bind mount path changed
             self.launcher.shutdown(timeout_s=5.0)
+        self._worker_stderr_tail.clear()
         ram_limit = (
             self._active_outcome.host_report.recommended_wsl_memory_bytes
             if self._active_outcome is not None
             else 24 * 1024**3
         )
         if self._cmd_builder is not None:
-            cmd = self._cmd_builder(source_dir, export_dir, ram_limit)
+            cmd = self._cmd_builder(source_dir or export_dir, export_dir, ram_limit)
         else:
             cmd = build_docker_serve_cmd(
                 source_dir=source_dir,
@@ -713,14 +817,15 @@ class MainWindow(QMainWindow):
                 host_status_interval_s=self._host_status_interval_s,
             )
         export_dir.mkdir(parents=True, exist_ok=True)
+        scratch_ref = self._cache_dir if self._cache_dir.exists() else (source_dir or export_dir)
         self.launcher.start(
             cmd,
             export_dir=export_dir,
             source_dir=source_dir,
-            scratch_dir=source_dir,
+            scratch_dir=scratch_ref,
             host_status_interval_s=self._host_status_interval_s,
         )
-        self.launcher.send_hello("0.1.0")
+        self.launcher.send_hello(self._current_version)
 
     def _on_test_model_first(self) -> None:
         self._pending_exam_kind = "pre"
@@ -741,13 +846,15 @@ class MainWindow(QMainWindow):
     def _on_run_exam_requested(self, spec: object) -> None:
         if not isinstance(spec, ExamSpec) or self._active_outcome is None:
             return
-        source_dir = self._active_outcome.model_dir
+        hf_repo = self._active_outcome.hf_repo_id
+        source_dir = None if hf_repo else self._active_outcome.model_dir
         export_dir = Path(self.model_page.export_path_edit.text().strip() or str(Path.home()))
         self._ensure_worker_running(source_dir, export_dir)
 
         req_id = f"exam-{uuid.uuid4().hex[:10]}"
         self._pending_exam_req_id = req_id
         topo = self._active_outcome.topology
+        worker_model_src = hf_repo or self._container_source_path
 
         if self._pending_exam_kind == "pre":
             target_dict = {
@@ -755,7 +862,6 @@ class MainWindow(QMainWindow):
                 "model_fingerprint": topo.behavior_fingerprint,
                 "total_bytes": topo.checkpoint_bytes,
             }
-            worker_model_src = self._container_source_path
         else:
             art = self._pending_post_artifact or {}
             art_dir = str(art.get("artifact_dir", ""))
@@ -774,8 +880,8 @@ class MainWindow(QMainWindow):
                 "total_bytes": int(art.get("total_bytes", 0)),
                 "artifact_dir": art_dir,
             }
-            worker_model_src = self._container_source_path
 
+        self._active_exam_running = True
         set_windows_sleep_inhibited(True)
         self.launcher.send_run_exam(
             RunExamRequest(
@@ -801,15 +907,17 @@ class MainWindow(QMainWindow):
         *,
         limit_per_task: int | None = None,
         extra: dict | None = None,
+        resume_job_id: str | None = None,
     ) -> StoredJobRecord | None:
         if self._active_outcome is None:
             return None
-        source_dir = self._active_outcome.model_dir
+        hf_repo = self._active_outcome.hf_repo_id
+        source_dir = None if hf_repo else self._active_outcome.model_dir
         export_dir = Path(self.model_page.export_path_edit.text().strip() or str(Path.home()))
         self._ensure_worker_running(source_dir, export_dir)
 
         topo = self._active_outcome.topology
-        job_id = f"job-{uuid.uuid4().hex[:8]}"
+        job_id = resume_job_id or f"job-{uuid.uuid4().hex[:8]}"
         codecs = list(self.model_page.selected_codecs())
         suite = self.model_page.suite_combo.currentText()
         if suite == "core-v2" and "math_logic" in self._active_user_topics:
@@ -817,7 +925,7 @@ class MainWindow(QMainWindow):
 
         rec = StoredJobRecord(
             job_id=job_id,
-            model_source=str(source_dir),
+            model_source=hf_repo or str(self._active_outcome.model_dir),
             model_fingerprint=topo.behavior_fingerprint,
             source_bytes=topo.checkpoint_bytes,
             codecs=codecs,
@@ -846,19 +954,68 @@ class MainWindow(QMainWindow):
         self.launcher.send_start_job(
             StartJobRequest(
                 job_id=job_id,
-                model_source=self._container_source_path,
+                model_source=hf_repo or self._container_source_path,
                 codecs=codecs,
-                suite=self.model_page.suite_combo.currentText(),
+                suite=suite,
                 threshold_avg=float(self.model_page.threshold_spin.value()),
                 floor_task=0.90,
                 user_topics=list(self._active_user_topics),
                 pre_exam_id=rec.pre_exam_id,
                 out_dir=self._container_export_root,
                 limit_per_task=limit_per_task,
+                resume=bool(resume_job_id),
                 extra=dict(extra or {}),
             )
         )
         return rec
+
+    def _on_resume_current_job(self) -> None:
+        if self._current_job is not None:
+            self._on_resume_job(self._current_job)
+
+    def _on_resume_job(self, rec_obj: object) -> None:
+        if not isinstance(rec_obj, StoredJobRecord):
+            return
+        from quantlab_core.inspect import is_hf_repo_id
+
+        rec = rec_obj
+        is_hf = is_hf_repo_id(rec.model_source)
+        source_dir = None if is_hf else Path(rec.model_source)
+        export_dir = Path(rec.export_dir or self.model_page.export_path_edit.text().strip() or str(Path.home()))
+        if rec.pre_exam_id and self._pre_exam is None:
+            self._pre_exam = self.job_store.load_exam(rec.pre_exam_id)
+            if self._pre_exam is not None:
+                self._active_user_topics = tuple(self._pre_exam.spec.selected_topics)
+
+        self._ensure_worker_running(source_dir, export_dir)
+        rec.status = "RUNNING"
+        self._current_job = rec
+        self.job_store.save_job(rec)
+
+        self.run_page.reset_for_job(
+            rec.job_id,
+            has_pre_exam=(self._pre_exam is not None),
+            codecs=rec.codecs,
+            execution_mode="Local",
+        )
+        self.run_page.stage_label.setText(f"Resuming job {rec.job_id} (purging unsealed staging)…")
+        self.stack.setCurrentWidget(self.run_page)
+
+        set_windows_sleep_inhibited(True)
+        self.launcher.send_start_job(
+            StartJobRequest(
+                job_id=rec.job_id,
+                model_source=rec.model_source if is_hf else self._container_source_path,
+                codecs=list(rec.codecs),
+                suite=rec.suite,
+                threshold_avg=float(self.model_page.threshold_spin.value()),
+                floor_task=0.90,
+                user_topics=list(self._active_user_topics),
+                pre_exam_id=rec.pre_exam_id,
+                out_dir=self._container_export_root,
+                resume=True,
+            )
+        )
 
     def _on_cancel_active_job(self) -> None:
         if self._current_job is None:
@@ -900,9 +1057,59 @@ class MainWindow(QMainWindow):
         self.topic_widget.set_show_no_baseline_warning(True)
         self.stack.setCurrentWidget(self.topic_widget)
 
+    def _on_hello_ack(self, ev: object) -> None:
+        if not isinstance(ev, HelloAckEvent):
+            return
+        self._worker_hello_ack = ev
+        gpu_txt = f" · {ev.gpu_name}" if ev.gpu_name else ""
+        self.status_left.setText(
+            f"QuantLab v{self._current_version} · Worker v{ev.engine_version}{gpu_txt}"
+        )
+
+    def _on_exam_started(self, ev: object) -> None:
+        if not isinstance(ev, ExamStartedEvent):
+            return
+        self._active_exam_running = True
+        self.status_left.setText(
+            f"QuantLab v{self._current_version} · Running {ev.target_kind} exam ({ev.suite_mode})…"
+        )
+        self.run_page.on_exam_started(ev.selected_topics, ev.suite_mode)
+
+    def _on_worker_stderr(self, line: str) -> None:
+        cleaned = line.strip()
+        if cleaned:
+            self._worker_stderr_tail.append(cleaned)
+            if len(self._worker_stderr_tail) > 40:
+                del self._worker_stderr_tail[:-40]
+
+    def _on_worker_process_exited(self, exit_code: int) -> None:
+        set_windows_sleep_inhibited(False)
+        was_running_job = self._current_job is not None and self._current_job.status == "RUNNING"
+        was_running_exam = self._active_exam_running
+        self._active_exam_running = False
+        if not was_running_job and not was_running_exam and exit_code == 0:
+            return
+        tail = " | ".join(self._worker_stderr_tail[-3:])
+        if was_running_job and self._current_job is not None:
+            self._current_job.status = "FAILED"
+            self.job_store.save_job(self._current_job)
+            self.run_page.on_worker_crashed(exit_code, stderr_tail=tail)
+            self.statistics_page.refresh_history()
+        self.status_left.setText(
+            f"QuantLab v{self._current_version} · Worker exited (code {exit_code})"
+        )
+        if (was_running_job or was_running_exam or exit_code != 0) and QApplication.instance() is not None and self.isVisible():
+            QMessageBox.warning(
+                self,
+                "QuantLab Worker Exited Unexpectedly",
+                f"The local worker container exited with code {exit_code}.\n"
+                + (f"\nLast worker stderr:\n{tail}" if tail else ""),
+            )
+
     def _on_exam_finished(self, ev: object) -> None:
         if not isinstance(ev, ExamFinishedEvent):
             return
+        self._active_exam_running = False
         set_windows_sleep_inhibited(False)
         card = self.job_store.exam_from_dict(ev.report_card)
         self.job_store.save_exam(card)
