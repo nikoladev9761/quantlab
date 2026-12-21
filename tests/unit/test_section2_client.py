@@ -15,16 +15,16 @@ import pytest
 from PySide6.QtWidgets import QApplication
 from quantlab_client import get_app_version
 from quantlab_client.services import (
+    HostProbeReport,
     JobStore,
     ModelInspectionOutcome,
     StoredJobRecord,
     inspect_hf_repo_headers,
-    probe_host_hardware,
 )
 from quantlab_client.services.github_notes import LatestCommitNote
 from quantlab_client.ui import MainWindow
 from quantlab_core.inspect import inspect_model_dir, is_hf_repo_id
-from quantlab_core.ir import PersistenceProfile
+from quantlab_core.ir import HardwareProfile, PersistenceProfile
 from quantlab_core.protocol import (
     ExamStartedEvent,
     HelloAckEvent,
@@ -41,6 +41,35 @@ def qapp() -> QApplication:
         app = QApplication([])
     assert isinstance(app, QApplication)
     return app
+
+
+def _fake_gpu_host_report() -> HostProbeReport:
+    """Deterministic local GPU report so headless CPU-only CI runners get GREEN verdicts."""
+    gib = 1024**3
+    hw = HardwareProfile(
+        gpu_name="NVIDIA GeForce RTX 5070 Ti",
+        gpu_uuid="GPU-TEST-0",
+        compute_capability=(12, 0),
+        vram_total_bytes=16 * gib,
+        vram_free_bytes=15 * gib,
+        ram_total_bytes=32 * gib,
+        ram_available_bytes=26 * gib,
+        shm_bytes=8 * gib,
+        scratch_free_bytes=200 * gib,
+        export_free_bytes=200 * gib,
+        logical_cores=14,
+        is_wsl2=True,
+        driver_version="621.14",
+    )
+    return HostProbeReport(
+        hardware=hw,
+        wsl_vm_working_set_bytes=0,
+        recommended_wsl_memory_bytes=26 * gib,
+        effective_host_ram_bytes=26 * gib,
+        memory_hygiene_warning=None,
+        storage_supported=True,
+        storage_warning=None,
+    )
 
 
 def _write_fake_model_dir(model_dir: Path) -> None:
@@ -101,7 +130,7 @@ def test_2_5_math_logic_suite_promotion_and_worker_signals_and_wizard(
     )
 
     topo = inspect_model_dir(model_dir)
-    host_rep = probe_host_hardware(scratch_path=model_dir, export_path=export_dir)
+    host_rep = _fake_gpu_host_report()
     verdict = VerdictPlanner().plan(
         topo, host_rep.hardware, ("fp8",), persistence=PersistenceProfile.SSD_ENDURANCE
     )
@@ -241,7 +270,7 @@ def test_2_6_resume_ui_live_probe_hf_repo_and_version_polish(
     assert sent_jobs[0].model_source == "Qwen/Qwen2.5-Test"
 
     # VerdictPanel 15s live probe update
-    host_rep = probe_host_hardware(scratch_path=tmp_path, export_path=tmp_path)
+    host_rep = _fake_gpu_host_report()
     verdict = VerdictPlanner().plan(hf_topo, host_rep.hardware, ("fp8",))
     win.model_page.set_inspection_outcome(
         ModelInspectionOutcome(
