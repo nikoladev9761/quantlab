@@ -106,12 +106,20 @@ def _resolve_gguf_tensor_type_specs(
     """Convert RecipeIR.tensor_assignments into validated `--tensor-type gguf=TYPE` flags (F-11)."""
     from quantlab_core.ir.recipe import assert_min_bits_per_weight
 
+    shape_by_name = {t.name: tuple(int(d) for d in t.shape) for t in topo.tensors}
     specs: list[str] = []
     for tname, opt in sorted(recipe.tensor_assignments.items()):
         if tname == "*":
             continue
         assert_min_bits_per_weight(opt.option_id, test_mode=test_mode)
         ggml_type = _OPTION_TO_GGML_TYPE.get(opt.option_id.upper(), opt.option_id.upper())
+        shape = shape_by_name.get(tname)
+        if shape and len(shape) >= 2:
+            ne0 = int(shape[-1])
+            if ggml_type in _K_QUANT_TYPES and ne0 % 256 != 0:
+                ggml_type = "Q8_0" if ne0 % 32 == 0 else "F16"
+            elif ggml_type in ("Q8_0", "Q4_0") and ne0 % 32 != 0:
+                ggml_type = "F16"
         gguf_name = (
             hf_to_gguf_tensor_name(tname, tie_word_embeddings=topo.arch.tie_word_embeddings)
             or tname
@@ -922,12 +930,18 @@ class GGUFCodec(QuantCodec):
                     elif hf_name.endswith(("k_proj.weight", "k_proj.bias")):
                         arr_f32 = permute_llama_qk(arr_f32, topo.arch.num_key_value_heads, topo.arch.head_dim)
 
-                # Prefer per-tensor RecipeIR assignment if specified, else resolved qtype
-                assigned_opt = candidate.recipe.tensor_assignments.get(hf_name)
-                if assigned_opt is not None:
-                    qtype_name = _OPTION_TO_GGML_TYPE.get(assigned_opt.option_id.upper(), "BF16")
+                # Use exact pre-resolved qtype from digest pass (preserving K-quant % 256 divisibility rules)
+                if gguf_name in qtypes:
+                    qtype_name = qtypes[gguf_name]
                 else:
-                    qtype_name = qtypes.get(gguf_name, "BF16")
+                    qtype_name = _resolve_gguf_qtype_for_tensor(
+                        hf_name,
+                        gguf_name,
+                        tuple(int(x) for x in arr_f32.shape),
+                        ftype=str(meta.get("ftype") or _resolve_option_id(candidate.recipe)),
+                        recipe=candidate.recipe,
+                        n_layers=topo.arch.num_hidden_layers,
+                    )
 
                 if qtype_name in qenum_map and arr_f32.ndim == 2 and arr_f32.shape[-1] % 32 == 0:
                     imat_arr: np.ndarray | None = None

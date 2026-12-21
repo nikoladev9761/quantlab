@@ -134,8 +134,48 @@ class StatisticsPage(QWidget):
         root.addWidget(ScreenActions(self.back_btn, [self.settings_btn]))
         root.addStretch()
 
+        self._last_quotas: dict[str, object] | None = None
+        self._last_usage: dict[str, object] | None = None
         self.set_key_state("offline")
         self.refresh_history()
+
+    def set_quotas(self, quotas: dict[str, object], usage: dict[str, object] | None = None) -> None:
+        """Render real per-API-key cloud quotas and consumption fetched from POST /v1/keys/verify."""
+        self._last_quotas = dict(quotas)
+        self._last_usage = dict(usage or {})
+        u = self._last_usage
+
+        jobs_lim = max(1, int(quotas.get("server_jobs_per_month", 10) or 10))
+        jobs_used = max(0, int(u.get("jobs_used_month", 0) or 0))
+        jobs_rem = max(0, jobs_lim - jobs_used)
+        jobs_pct = round(100.0 * min(1.0, jobs_used / jobs_lim))
+        self.jobs_card.set_data(
+            f"{jobs_used} / {jobs_lim}",
+            jobs_pct,
+            f"{jobs_rem} cloud optimization jobs remaining",
+        )
+
+        exams_lim = max(1, int(quotas.get("exams_per_month", 20) or 20))
+        exams_used = max(0, int(u.get("exams_used_month", 0) or 0))
+        exams_rem = max(0, exams_lim - exams_used)
+        exams_pct = round(100.0 * min(1.0, exams_used / exams_lim))
+        self.exams_card.set_data(
+            f"{exams_used} / {exams_lim}",
+            exams_pct,
+            f"{exams_rem} cloud exams remaining — never burns job quota",
+        )
+
+        gpu_lim_s = max(1.0, float(quotas.get("gpu_seconds_limit", 36000.0) or 36000.0))
+        gpu_used_s = max(0.0, float(u.get("gpu_seconds_used", 0.0) or 0.0))
+        gpu_lim_h = gpu_lim_s / 3600.0
+        gpu_used_h = gpu_used_s / 3600.0
+        gpu_rem_h = max(0.0, gpu_lim_h - gpu_used_h)
+        gpu_pct = round(100.0 * min(1.0, gpu_used_s / gpu_lim_s))
+        self.hours_card.set_data(
+            f"{gpu_used_h:.1f} / {gpu_lim_h:.1f} h",
+            gpu_pct,
+            f"{gpu_rem_h:.1f} GPU-hours remaining this cycle",
+        )
 
     def set_key_state(self, state: str) -> None:
         if state == "active":
@@ -145,10 +185,15 @@ class StatisticsPage(QWidget):
                 tone="green",
                 badge_text="Active",
             )
-            self.jobs_card.set_data("0 / 15", 0, "15 cloud optimization jobs remaining")
-            self.exams_card.set_data("0 / 25", 0, "Separate quota — never burns job quota")
-            self.hours_card.set_data("0.0 / 40.0 h", 0, "40.0 GPU-hours remaining this cycle")
+            if self._last_quotas is not None:
+                self.set_quotas(self._last_quotas, self._last_usage)
+            else:
+                self.jobs_card.set_data("— / —", 0, "Syncing live cloud quota…")
+                self.exams_card.set_data("— / —", 0, "Separate quota — never burns job quota")
+                self.hours_card.set_data("— / —", 0, "Syncing live GPU-hour balance…")
         elif state == "revoked":
+            self._last_quotas = None
+            self._last_usage = None
             self.banner.set_banner(
                 "API Key Rejected (401) — Cloud Quotas Unavailable",
                 "Your API key is revoked or expired. Update your key in Settings to restore Cloud Jobs and Cloud Exams.",
@@ -159,6 +204,8 @@ class StatisticsPage(QWidget):
             self.exams_card.set_data("— / —", None, "Disabled for revoked key")
             self.hours_card.set_data("— / —", None, "Local runs remain unrestricted")
         else:
+            self._last_quotas = None
+            self._last_usage = None
             self.banner.set_banner(
                 "Local-Only Mode — No Active Cloud Key",
                 "Cloud monthly quotas are unavailable without an API key. Local jobs do not consume cloud quota.",

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -107,6 +107,8 @@ class KeyVerifyResult:
     status_code: int
     tier: str = "free"
     detail: str = ""
+    quotas: dict[str, Any] = field(default_factory=dict)
+    usage: dict[str, Any] = field(default_factory=dict)
 
 
 def save_api_key(api_key: str) -> None:
@@ -147,6 +149,8 @@ def verify_key_soft(api_base_url: str, api_key: str, *, timeout_s: float = 5.0) 
                 status_code=200,
                 tier=str(data.get("tier", "pro")),
                 detail="Verified",
+                quotas=dict(data.get("quotas") or {}),
+                usage=dict(data.get("usage") or {}),
             )
         return KeyVerifyResult(
             valid=False,

@@ -5,7 +5,6 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import importlib.metadata
-import io
 import json
 import shutil
 import tarfile
@@ -357,6 +356,8 @@ class PipelineRunner:
             topo,
             self.hardware,
             data_dir=self.scratch_root,
+            calib_texts=job.extra.get("calib_texts"),
+            calib_id_override=job.extra.get("calib_id"),
             test_mode=job.test_mode,
         )
         prof_actual = max(0.05, time.monotonic() - t_prof)
@@ -1019,6 +1020,9 @@ class PipelineRunner:
                         else:
                             rt_fn = None
 
+                        rep_extra: dict[str, Any] = {"suite": job.suite}
+                        if job.extra.get("calib_metadata"):
+                            rep_extra["calibration"] = dict(job.extra["calib_metadata"])
                         sealed, report = self.store.publish(
                             job_id=job.job_id,
                             artifact_id=_art_id,
@@ -1033,7 +1037,7 @@ class PipelineRunner:
                             suite_tasks=suite_tasks,
                             ctx=_stage_ctx,
                             runtime_check_fn=rt_fn,
-                            report_extra={"suite": job.suite},
+                            report_extra=rep_extra,
                         )
                         final_cand = _cand_res
                         if rt_box:
@@ -1154,8 +1158,15 @@ def run_server_track(
     *,
     scratch_root: Path = Path("/data"),
     limit_per_task: int | None = None,
+    calib_texts: Sequence[str] | None = None,
+    calib_metadata: Mapping[str, Any] | None = None,
+    enable_runtime_check: bool = True,
 ) -> dict[str, Any]:
-    """Execute a single codec optimization track inside the Zero-IAM server-worker container."""
+    """Execute a single codec optimization track inside the Zero-IAM server-worker container.
+
+    Returns an on-disk `payload_path` (never buffering multi-GB GGUF or tarballs in RAM)
+    so the server worker can stream directly to GCS via signed-URL `GcsBrokerStore.write_file()`.
+    """
     job_id = str(spec.get("job_id") or uuid.uuid4().hex[:12])
     raw_gp = dict(spec.get("gate_policy") or {})
     gate_policy = GatePolicy(
@@ -1172,7 +1183,21 @@ def run_server_track(
     export_root = scratch_base / "server_export" / job_id / codec_id
     export_root.mkdir(parents=True, exist_ok=True)
 
-    suite_name = str(spec.get("suite") or "core-v2")
+    suite_name = str(spec.get("suite") or raw_gp.get("suite") or "core-v2")
+    job_extra: dict[str, Any] = {}
+    if calib_texts:
+        job_extra["calib_texts"] = list(calib_texts)
+    if calib_metadata:
+        job_extra["calib_metadata"] = dict(calib_metadata)
+        if calib_metadata.get("opaque_calib_id"):
+            job_extra["calib_id"] = str(calib_metadata["opaque_calib_id"])
+    if raw_gp.get("tasks_override"):
+        job_extra["tasks_override"] = tuple(str(t) for t in raw_gp["tasks_override"])
+
+    eff_limit = limit_per_task
+    if eff_limit is None and raw_gp.get("limit_per_task") is not None:
+        eff_limit = int(raw_gp["limit_per_task"])
+
     job_spec = JobSpec(
         job_id=job_id,
         model_source=str(model_dir),
@@ -1182,13 +1207,19 @@ def run_server_track(
         test_mode=False,
         publish=True,
         out_dir=str(export_root),
+        extra=job_extra,
     )
     runner = PipelineRunner(
         export_root=export_root,
         scratch_root=scratch_base,
         solver=_discover_server_solver(),
     )
-    res = runner.run_job(job_spec, gate_policy, limit_per_task=limit_per_task)
+    res = runner.run_job(
+        job_spec,
+        gate_policy,
+        limit_per_task=eff_limit,
+        enable_runtime_check=enable_runtime_check,
+    )
     if not res.sealed_artifacts:
         raise RuntimeError(
             f"Server track {codec_id!r} produced no gate-passing artifact: {res.track_errors}"
@@ -1204,7 +1235,8 @@ def run_server_track(
         ),
         res.results[-1],
     )
-    cand_items = load_distilled_items_gz(art_dir / "items" / "candidate.jsonl.gz")
+    items_path = art_dir / "items" / "candidate.jsonl.gz"
+    cand_items = load_distilled_items_gz(items_path)
     suite = load_suite(suite_name, user_topics=gate_policy.user_topics)
     suite_tasks = list(job_spec.extra.get("tasks_override", suite.tasks))
 
@@ -1212,15 +1244,14 @@ def run_server_track(
         gguf_files = sorted(art_dir.glob("*.gguf"))
         if not gguf_files:
             raise RuntimeError(f"Sealed GGUF directory {art_dir} contained no .gguf file")
-        payload = gguf_files[0].read_bytes()
+        payload_path = gguf_files[0]
         ext = "gguf"
     else:
-        buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        payload_path = export_root / f"{job_id}_{codec_id}.tar.gz"
+        with tarfile.open(payload_path, mode="w:gz", compresslevel=1) as tf:
             for fp in sorted(art_dir.rglob("*")):
                 if fp.is_file():
                     tf.add(fp, arcname=fp.relative_to(art_dir).as_posix())
-        payload = buf.getvalue()
         ext = "tar.gz"
 
     report_body = json.loads(Path(sealed.report_path).read_text(encoding="utf-8"))
@@ -1239,10 +1270,20 @@ def run_server_track(
         "runtime_check": asdict(win_cand.runtime_check) if win_cand.runtime_check else None,
     }
     return {
-        "payload": payload,
+        "payload_path": str(payload_path),
+        "total_bytes": int(payload_path.stat().st_size),
         "ext": ext,
         "variant_id": sealed.variant_id,
         "report_body": report_body,
         "gate_verification": gate_verification,
+        "artifact_dir": str(art_dir),
+        "items_path": str(items_path) if items_path.exists() else None,
+        "arch_family": res.topology.arch.arch_family,
+        "param_count": int(res.topology.param_count),
+        "avg_bpw": round(
+            (payload_path.stat().st_size * 8.0) / max(1, int(res.topology.param_count)),
+            4,
+        ),
+        "kld": win_cand.kld,
     }
 

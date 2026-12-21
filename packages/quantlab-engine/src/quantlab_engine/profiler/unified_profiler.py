@@ -165,6 +165,8 @@ class UnifiedModelProfiler:
         seq_len: int | None = None,
         micro_batch_size: int | None = None,
         data_dir: Path | None = None,
+        calib_texts: Sequence[str] | None = None,
+        calib_id_override: str | None = None,
         calib_token_ids: Sequence[Sequence[int]] | None = None,
         kld_token_ids: Sequence[Sequence[int]] | None = None,
         llama_tokenizer_gguf: Path | None = None,
@@ -189,23 +191,26 @@ class UnifiedModelProfiler:
         set_oom_score_adj(1000)
         enforce_stage_vram_cap(hw)
 
-        calib_texts = (
-            []
-            if calib_token_ids is not None
-            else load_default_calibration_texts(num_samples=eff_samples, data_dir=eff_data_dir)
-        )
+        if calib_token_ids is not None:
+            eff_calib_texts: list[str] = []
+        elif calib_texts is not None and len(calib_texts) > 0:
+            eff_calib_texts = [str(t) for t in calib_texts if str(t).strip()]
+        else:
+            eff_calib_texts = load_default_calibration_texts(num_samples=eff_samples, data_dir=eff_data_dir)
         kld_texts = (
             []
             if kld_token_ids is not None
             else load_kld_reference_texts(data_dir=eff_data_dir)
         )
 
-        if calib_token_ids is not None:
+        if calib_id_override:
+            calib_sha = str(calib_id_override)
+        elif calib_token_ids is not None:
             calib_sha = hashlib.sha256(
                 json.dumps({"token_ids": [list(r) for r in calib_token_ids], "seq_len": eff_seq_len}).encode("utf-8")
             ).hexdigest()[:16]
         else:
-            calib_sha = compute_calib_sha256(calib_texts, seq_len=eff_seq_len)
+            calib_sha = compute_calib_sha256(eff_calib_texts, seq_len=eff_seq_len)
 
         if kld_token_ids is not None:
             kld_key = hashlib.sha256(
@@ -268,7 +273,7 @@ class UnifiedModelProfiler:
                 pad_id=pad_id,
             )
 
-        calib_ids_t, calib_mask_t = _tokenize_to_packed(calib_texts, calib_token_ids, eff_samples)
+        calib_ids_t, calib_mask_t = _tokenize_to_packed(eff_calib_texts, calib_token_ids, eff_samples)
         kld_target_n = len(kld_token_ids) if kld_token_ids is not None else max(1, len(kld_texts))
         kld_ids_t, kld_mask_t = _tokenize_to_packed(kld_texts, kld_token_ids, kld_target_n)
 

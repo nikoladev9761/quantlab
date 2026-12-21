@@ -6,8 +6,10 @@ import ctypes
 import os
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, Signal
@@ -35,11 +37,14 @@ from quantlab_core.ir.exam import (
     build_exam_comparison,
 )
 from quantlab_core.protocol import (
+    ArtifactSealedEvent,
+    ErrorEvent,
     ExamFinishedEvent,
     ExamStartedEvent,
     HelloAckEvent,
     JobFinishedEvent,
     RunExamRequest,
+    StageProgressEvent,
     StartJobRequest,
 )
 from quantlab_core.requirements import GeometryProbeResult, VerdictPlanner
@@ -50,6 +55,7 @@ from quantlab_client.services.docker_env import (
 )
 from quantlab_client.services.job_store import JobStore, StoredJobRecord
 from quantlab_client.services.key_client import load_api_key
+from quantlab_client.services.server_client import ServerClient
 from quantlab_client.services.update_client import (
     DEFAULT_API_BASE_URL,
     DEFAULT_DL_BASE_URL,
@@ -115,6 +121,12 @@ class MainWindow(QMainWindow):
 
     _update_check_done = Signal(object, bool)  # UpdateCheckResult, open_dialog_when_done
     _live_probe_done = Signal(bool, object)  # ok, dict | str
+    _cloud_quotas_loaded = Signal(object, object)  # quotas dict, usage dict
+    _cloud_stage_progress = Signal(object)  # StageProgressEvent
+    _cloud_artifact_sealed = Signal(object)  # ArtifactSealedEvent
+    _cloud_job_finished = Signal(object)  # JobFinishedEvent
+    _cloud_exam_finished = Signal(object)  # ExamFinishedEvent
+    _cloud_error = Signal(object)  # ErrorEvent
 
     def __init__(
         self,
@@ -122,6 +134,8 @@ class MainWindow(QMainWindow):
         job_store: JobStore | None = None,
         worker_launcher: WorkerLauncher | None = None,
         worker_cmd_builder: Callable[[Path, Path, int], Sequence[str]] | None = None,
+        server_client: ServerClient | None = None,
+        cloud_poll_interval_s: float = 10.0,
         container_source_path: str = "/source",
         container_export_root: str = "/export",
         host_status_interval_s: float = 30.0,
@@ -136,6 +150,8 @@ class MainWindow(QMainWindow):
         self.job_store = job_store or JobStore()
         self.launcher = worker_launcher or WorkerLauncher(self)
         self._cmd_builder = worker_cmd_builder
+        self._injected_server_client = server_client
+        self._cloud_poll_interval_s = max(0.05, float(cloud_poll_interval_s))
         self._container_source_path = container_source_path
         self._container_export_root = container_export_root
         self._host_status_interval_s = host_status_interval_s
@@ -161,6 +177,10 @@ class MainWindow(QMainWindow):
         self._worker_stderr_tail: list[str] = []
         self._active_exam_running = False
         self._live_probe_running = False
+        self._active_cloud_job_id: str | None = None
+        self._cloud_cancel_event = threading.Event()
+        self._last_cloud_upload_id: str | None = None
+        self._last_cloud_upload_dir: str | None = None
 
         # Root layout: Top Titlebar | (Left Nav + Scrollable Content Stack) | Bottom Statusbar
         central = QWidget()
@@ -479,6 +499,12 @@ class MainWindow(QMainWindow):
         self.settings_page.open_wizard_requested.connect(self._open_wizard)
         self._update_check_done.connect(self._on_update_check_done)
         self._live_probe_done.connect(self._on_live_probe_done)
+        self._cloud_quotas_loaded.connect(self._on_cloud_quotas_loaded)
+        self._cloud_stage_progress.connect(self.run_page.on_stage_progress)
+        self._cloud_artifact_sealed.connect(self.run_page.on_artifact_sealed)
+        self._cloud_job_finished.connect(self._on_job_finished)
+        self._cloud_exam_finished.connect(self._on_exam_finished)
+        self._cloud_error.connect(self._on_worker_error)
 
         # WorkerLauncher signals
         self.launcher.hello_ack_received.connect(self._on_hello_ack)
@@ -557,6 +583,7 @@ class MainWindow(QMainWindow):
                 self.settings_page.about_panel.set_update_available(None)
                 if os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
                     self._trigger_update_check(open_dialog=False)
+            self._trigger_cloud_quota_refresh()
         elif state == "revoked":
             self._latest_update_result = None
             self.settings_page.about_panel.set_update_available(None)
@@ -567,6 +594,47 @@ class MainWindow(QMainWindow):
             self.settings_page.about_panel.set_update_available(None)
             set_badge(self.api_key_pill, "Local-Only (No Key)", "muted")
             set_badge(self.update_pill, "Updates Locked", "muted")
+
+    def _get_server_client(self) -> ServerClient | None:
+        if self._injected_server_client is not None:
+            return self._injected_server_client
+        api_key = load_api_key()
+        if not api_key:
+            return None
+        return ServerClient(
+            DEFAULT_API_BASE_URL,
+            api_key,
+            dl_base_url=DEFAULT_DL_BASE_URL,
+            client_version=self._current_version,
+        )
+
+    def _is_cloud_execution_selected(self) -> bool:
+        return (
+            self.model_page.execution_mode == "cloud"
+            and self._api_key_state == "active"
+            and self._get_server_client() is not None
+        )
+
+    def _trigger_cloud_quota_refresh(self) -> None:
+        client = self._get_server_client()
+        if client is None:
+            return
+        if self._injected_server_client is None and os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+            return
+
+        def _bg() -> None:
+            with suppress(Exception):
+                data = client.fetch_quotas()
+                quotas = dict(data.get("quotas") or {})
+                usage = dict(data.get("usage") or {})
+                if quotas:
+                    self._cloud_quotas_loaded.emit(quotas, usage)
+
+        threading.Thread(target=_bg, daemon=True, name="ql-quota-refresh").start()
+
+    def _on_cloud_quotas_loaded(self, quotas: object, usage: object) -> None:
+        if isinstance(quotas, dict):
+            self.statistics_page.set_quotas(quotas, usage if isinstance(usage, dict) else {})
 
     def _trigger_update_check(self, *, open_dialog: bool) -> None:
         if self._checking_updates:
@@ -849,12 +917,9 @@ class MainWindow(QMainWindow):
         hf_repo = self._active_outcome.hf_repo_id
         source_dir = None if hf_repo else self._active_outcome.model_dir
         export_dir = Path(self.model_page.export_path_edit.text().strip() or str(Path.home()))
-        self._ensure_worker_running(source_dir, export_dir)
-
         req_id = f"exam-{uuid.uuid4().hex[:10]}"
         self._pending_exam_req_id = req_id
         topo = self._active_outcome.topology
-        worker_model_src = hf_repo or self._container_source_path
 
         if self._pending_exam_kind == "pre":
             target_dict = {
@@ -881,6 +946,29 @@ class MainWindow(QMainWindow):
                 "artifact_dir": art_dir,
             }
 
+        if self._is_cloud_execution_selected():
+            client = self._get_server_client()
+            assert client is not None
+            self._active_exam_running = True
+            self._cloud_cancel_event.clear()
+            self.run_page.on_exam_started(list(spec.selected_topics), spec.suite_mode)
+            exam_spec_dict = {
+                "selected_topics": list(spec.selected_topics),
+                "suite_mode": spec.suite_mode,
+            }
+            self._run_cloud_exam_async(
+                client=client,
+                req_id=req_id,
+                hf_repo=hf_repo,
+                source_dir=source_dir,
+                target_dict=target_dict,
+                exam_spec_dict=exam_spec_dict,
+            )
+            return
+
+        self._ensure_worker_running(source_dir, export_dir)
+        worker_model_src = hf_repo or self._container_source_path
+
         self._active_exam_running = True
         set_windows_sleep_inhibited(True)
         self.launcher.send_run_exam(
@@ -895,6 +983,80 @@ class MainWindow(QMainWindow):
                 dev_limit=self._dev_exam_limit,
             )
         )
+
+    def _run_cloud_exam_async(
+        self,
+        *,
+        client: ServerClient,
+        req_id: str,
+        hf_repo: str | None,
+        source_dir: Path | None,
+        target_dict: dict,
+        exam_spec_dict: dict,
+    ) -> None:
+        def _bg() -> None:
+            try:
+                upload_id: str | None = None
+                if target_dict.get("kind") == "source" and not hf_repo and source_dir is not None:
+                    src_key = str(source_dir.resolve())
+                    if self._last_cloud_upload_dir == src_key and self._last_cloud_upload_id:
+                        upload_id = self._last_cloud_upload_id
+                    else:
+                        upload_id = client.upload_model_dir(
+                            source_dir,
+                            idempotency_key=f"upl-exam-{req_id}",
+                        )
+                        self._last_cloud_upload_dir = src_key
+                        self._last_cloud_upload_id = upload_id
+
+                submitted = client.submit_exam_job(
+                    exam_target=target_dict,
+                    exam_spec=exam_spec_dict,
+                    idempotency_key=f"exam-{req_id}",
+                    source_hf_repo=hf_repo,
+                    source_upload_id=upload_id,
+                )
+                cloud_job_id = str(submitted["job_id"])
+                self._active_cloud_job_id = cloud_job_id
+
+                terminal_states = {
+                    "EXAM_COMPLETE",
+                    "SUCCEEDED",
+                    "FAILED",
+                    "CANCELLED",
+                    "E_WORKER_CRASH",
+                    "E_TIMEOUT",
+                    "E_DRIVER",
+                    "E_SOURCE_GONE",
+                }
+                while not self._cloud_cancel_event.is_set():
+                    st_doc = client.get_job(cloud_job_id)
+                    status = str(st_doc.get("status", "QUEUED")).upper()
+                    if status in terminal_states or status.startswith("E_"):
+                        exams = list(st_doc.get("exams") or ())
+                        if status == "EXAM_COMPLETE" and exams:
+                            self._cloud_exam_finished.emit(
+                                ExamFinishedEvent(request_id=req_id, report_card=dict(exams[-1]))
+                            )
+                        else:
+                            self._cloud_error.emit(
+                                ErrorEvent(
+                                    code="CLOUD_EXAM_FAILED",
+                                    message=f"Cloud exam {cloud_job_id} ended with status {status}",
+                                )
+                            )
+                        return
+                    time.sleep(self._cloud_poll_interval_s)
+            except Exception as exc:  # noqa: BLE001 - surface cloud exam failures cleanly in UI
+                self._cloud_error.emit(
+                    ErrorEvent(code="CLOUD_EXAM_ERROR", message=f"Cloud exam error: {exc}")
+                )
+            finally:
+                self._active_cloud_job_id = None
+                self._active_exam_running = False
+                self._trigger_cloud_quota_refresh()
+
+        threading.Thread(target=_bg, daemon=True, name="ql-cloud-exam").start()
 
     def _on_optimize_after_pre_exam(self, card: object) -> None:
         if isinstance(card, ExamReportCard):
@@ -914,15 +1076,53 @@ class MainWindow(QMainWindow):
         hf_repo = self._active_outcome.hf_repo_id
         source_dir = None if hf_repo else self._active_outcome.model_dir
         export_dir = Path(self.model_page.export_path_edit.text().strip() or str(Path.home()))
-        self._ensure_worker_running(source_dir, export_dir)
-
         topo = self._active_outcome.topology
-        job_id = resume_job_id or f"job-{uuid.uuid4().hex[:8]}"
         codecs = list(self.model_page.selected_codecs())
         suite = self.model_page.suite_combo.currentText()
         if suite == "core-v2" and "math_logic" in self._active_user_topics:
             suite = "extended-v2"
 
+        if self._is_cloud_execution_selected() and not resume_job_id:
+            client = self._get_server_client()
+            assert client is not None
+            job_id = f"cloud-{uuid.uuid4().hex[:8]}"
+            rec = StoredJobRecord(
+                job_id=job_id,
+                model_source=hf_repo or str(self._active_outcome.model_dir),
+                model_fingerprint=topo.behavior_fingerprint,
+                source_bytes=topo.checkpoint_bytes,
+                codecs=codecs,
+                suite=suite,
+                pre_exam_id=self._pre_exam.exam_id if self._pre_exam is not None else None,
+                status="RUNNING",
+                export_dir=str(export_dir),
+            )
+            self._current_job = rec
+            self.job_store.save_job(rec)
+            self.run_page.reset_for_job(
+                job_id,
+                has_pre_exam=(self._pre_exam is not None),
+                codecs=codecs,
+                execution_mode="Cloud Server",
+            )
+            self.stack.setCurrentWidget(self.run_page)
+            self._cloud_cancel_event.clear()
+            self._run_cloud_optimize_async(
+                client=client,
+                local_rec=rec,
+                hf_repo=hf_repo,
+                source_dir=source_dir,
+                export_dir=export_dir,
+                codecs=codecs,
+                suite=suite,
+                threshold_avg=float(self.model_page.threshold_spin.value()),
+                param_count=int(topo.param_count),
+            )
+            return rec
+
+        self._ensure_worker_running(source_dir, export_dir)
+
+        job_id = resume_job_id or f"job-{uuid.uuid4().hex[:8]}"
         rec = StoredJobRecord(
             job_id=job_id,
             model_source=hf_repo or str(self._active_outcome.model_dir),
@@ -937,16 +1137,11 @@ class MainWindow(QMainWindow):
         self._current_job = rec
         self.job_store.save_job(rec)
 
-        exec_lbl = (
-            "Cloud Server"
-            if (self.model_page.execution_mode == "cloud" and self._api_key_state == "active")
-            else "Local"
-        )
         self.run_page.reset_for_job(
             job_id,
             has_pre_exam=(self._pre_exam is not None),
             codecs=codecs,
-            execution_mode=exec_lbl,
+            execution_mode="Local",
         )
         self.stack.setCurrentWidget(self.run_page)
 
@@ -968,6 +1163,210 @@ class MainWindow(QMainWindow):
             )
         )
         return rec
+
+    def _run_cloud_optimize_async(
+        self,
+        *,
+        client: ServerClient,
+        local_rec: StoredJobRecord,
+        hf_repo: str | None,
+        source_dir: Path | None,
+        export_dir: Path,
+        codecs: list[str],
+        suite: str,
+        threshold_avg: float,
+        param_count: int,
+    ) -> None:
+        def _bg() -> None:
+            t0 = time.monotonic()
+            cloud_job_id = local_rec.job_id
+            try:
+                upload_id: str | None = None
+                if not hf_repo and source_dir is not None:
+                    src_key = str(source_dir.resolve())
+                    if self._last_cloud_upload_dir == src_key and self._last_cloud_upload_id:
+                        upload_id = self._last_cloud_upload_id
+                    else:
+                        self._cloud_stage_progress.emit(
+                            StageProgressEvent(
+                                job_id=cloud_job_id,
+                                stage_id="cloud.upload",
+                                track_id="cloud",
+                                fraction=0.05,
+                                message="Uploading model files to QuantLab Cloud…",
+                            )
+                        )
+
+                        def _upl_cb(fname: str, sent: int, total: int) -> None:
+                            frac = min(0.95, sent / max(1, total))
+                            self._cloud_stage_progress.emit(
+                                StageProgressEvent(
+                                    job_id=cloud_job_id,
+                                    stage_id="cloud.upload",
+                                    track_id="cloud",
+                                    fraction=frac,
+                                    message=f"Uploading {fname} ({sent // (1024 * 1024)}/{max(1, total // (1024 * 1024))} MiB)…",
+                                )
+                            )
+
+                        upload_id = client.upload_model_dir(
+                            source_dir,
+                            idempotency_key=f"upl-{local_rec.job_id}",
+                            progress_cb=_upl_cb,
+                        )
+                        self._last_cloud_upload_dir = src_key
+                        self._last_cloud_upload_id = upload_id
+
+                payload: dict[str, object] = {
+                    "job_kind": "optimize",
+                    "formats": list(codecs),
+                    "min_bits_per_weight": 4.0,
+                    "pre_exam_id": local_rec.pre_exam_id,
+                    "gate_policy": {
+                        "threshold_avg": threshold_avg,
+                        "floor_task": 0.90,
+                        "user_topics": list(self._active_user_topics),
+                        "suite": suite,
+                        "param_count": param_count,
+                    },
+                }
+                if hf_repo:
+                    payload["source_hf_repo"] = hf_repo
+                elif upload_id:
+                    payload["source_upload_id"] = upload_id
+
+                submitted = client.submit_job(payload, idempotency_key=f"opt-{local_rec.job_id}")
+                cloud_job_id = str(submitted["job_id"])
+                self._active_cloud_job_id = cloud_job_id
+                local_rec.job_id = cloud_job_id
+                self.job_store.save_job(local_rec)
+
+                self._cloud_stage_progress.emit(
+                    StageProgressEvent(
+                        job_id=cloud_job_id,
+                        stage_id="cloud.batch",
+                        track_id="cloud",
+                        fraction=0.15,
+                        message=f"Submitted cloud job {cloud_job_id} (QUEUED)…",
+                    )
+                )
+
+                terminal_states = {"SUCCEEDED", "PARTIAL", "FAILED", "NO_PASS", "CANCELLED"}
+                status_fracs = {
+                    "QUEUED": 0.15,
+                    "DISPATCHED": 0.25,
+                    "PROVISIONING": 0.35,
+                    "RUNNING": 0.65,
+                    "PREEMPTED": 0.50,
+                    "FINALIZING": 0.85,
+                }
+                final_doc: dict[str, object] = {}
+                while not self._cloud_cancel_event.is_set():
+                    st_doc = client.get_job(cloud_job_id)
+                    status = str(st_doc.get("status", "QUEUED")).upper()
+                    if status in terminal_states or status.startswith("E_"):
+                        final_doc = st_doc
+                        break
+                    self._cloud_stage_progress.emit(
+                        StageProgressEvent(
+                            job_id=cloud_job_id,
+                            stage_id="cloud.batch",
+                            track_id="cloud",
+                            fraction=status_fracs.get(status, 0.5),
+                            message=f"Cloud Batch job {cloud_job_id}: {status}…",
+                        )
+                    )
+                    time.sleep(self._cloud_poll_interval_s)
+
+                if self._cloud_cancel_event.is_set():
+                    with suppress(Exception):
+                        client.cancel_job(cloud_job_id)
+                    self._cloud_job_finished.emit(
+                        JobFinishedEvent(
+                            job_id=cloud_job_id,
+                            status="CANCELLED",
+                            sealed_artifacts=[],
+                            track_errors={},
+                            elapsed_seconds=round(max(0.0, time.monotonic() - t0), 2),
+                        )
+                    )
+                    return
+
+                final_status = str(final_doc.get("status", "FAILED")).upper()
+                sealed_list: list[dict[str, object]] = []
+                if final_status in ("SUCCEEDED", "PARTIAL"):
+                    for art in list(final_doc.get("artifacts") or ()):
+                        if not isinstance(art, dict) or art.get("expired"):
+                            continue
+                        art_id = str(art["artifact_id"])
+                        codec_id = str(art.get("codec_id", "gguf"))
+                        variant_id = str(art.get("variant_id", ""))
+                        art_dir = export_dir / cloud_job_id / codec_id
+                        self._cloud_stage_progress.emit(
+                            StageProgressEvent(
+                                job_id=cloud_job_id,
+                                stage_id=f"cloud.download.{codec_id}",
+                                track_id=codec_id,
+                                fraction=0.90,
+                                message=f"Downloading verified {codec_id.upper()} artifact via quantlab-dl…",
+                            )
+                        )
+                        dl_file, _rep, _sha = client.download_artifact(art_id, art_dir)
+                        ev_art = ArtifactSealedEvent(
+                            job_id=cloud_job_id,
+                            artifact_id=art_id,
+                            codec_id=codec_id,
+                            variant_id=variant_id,
+                            artifact_dir=str(art_dir),
+                            total_bytes=int(dl_file.stat().st_size),
+                            report_path=str(art_dir / "report.json"),
+                            verified_manifest_path=str(art_dir / "report.json"),
+                        )
+                        self._cloud_artifact_sealed.emit(ev_art)
+                        sealed_list.append(
+                            {
+                                "job_id": cloud_job_id,
+                                "artifact_id": art_id,
+                                "codec_id": codec_id,
+                                "variant_id": variant_id,
+                                "artifact_dir": str(art_dir),
+                                "total_bytes": int(dl_file.stat().st_size),
+                                "report_path": str(art_dir / "report.json"),
+                            }
+                        )
+
+                mapped_status = (
+                    "COMPLETE"
+                    if final_status == "SUCCEEDED"
+                    else (final_status if final_status in ("PARTIAL", "NO_PASS", "CANCELLED") else "FAILED")
+                )
+                self._cloud_job_finished.emit(
+                    JobFinishedEvent(
+                        job_id=cloud_job_id,
+                        status=mapped_status,  # type: ignore[arg-type]
+                        sealed_artifacts=sealed_list,
+                        track_errors={} if final_status in ("SUCCEEDED", "PARTIAL") else {"cloud": final_status},
+                        elapsed_seconds=round(max(0.0, time.monotonic() - t0), 2),
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 - surface cloud optimization error cleanly
+                self._cloud_error.emit(
+                    ErrorEvent(code="CLOUD_JOB_ERROR", message=f"Cloud optimization failed: {exc}")
+                )
+                self._cloud_job_finished.emit(
+                    JobFinishedEvent(
+                        job_id=cloud_job_id,
+                        status="FAILED",
+                        sealed_artifacts=[],
+                        track_errors={"cloud": str(exc)},
+                        elapsed_seconds=round(max(0.0, time.monotonic() - t0), 2),
+                    )
+                )
+            finally:
+                self._active_cloud_job_id = None
+                self._trigger_cloud_quota_refresh()
+
+        threading.Thread(target=_bg, daemon=True, name="ql-cloud-opt").start()
 
     def _on_resume_current_job(self) -> None:
         if self._current_job is not None:
@@ -1024,6 +1423,17 @@ class MainWindow(QMainWindow):
             dlg = CancelConfirmDialog(self)
             if dlg.exec() != CancelConfirmDialog.DialogCode.Accepted:
                 return
+        if self._active_cloud_job_id is not None:
+            self._cloud_cancel_event.set()
+            client = self._get_server_client()
+            if client is not None:
+                cid = self._active_cloud_job_id
+                threading.Thread(
+                    target=lambda: client.cancel_job(cid),
+                    daemon=True,
+                    name="ql-cloud-cancel",
+                ).start()
+            return
         self.launcher.send_cancel_job(self._current_job.job_id)
 
     def _on_job_finished(self, ev: object) -> None:
