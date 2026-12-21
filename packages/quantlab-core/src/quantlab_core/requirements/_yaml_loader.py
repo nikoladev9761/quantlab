@@ -60,7 +60,8 @@ def load_yaml_text(text: str) -> dict[str, Any]:
     try:
         import yaml  # type: ignore[import-not-found]
 
-        loaded = yaml.safe_load(text)
+        loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+        loaded = yaml.load(text, Loader=loader)
         return dict(loaded) if isinstance(loaded, dict) else {}
     except ImportError:
         pass

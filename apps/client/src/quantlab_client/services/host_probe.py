@@ -53,14 +53,15 @@ def is_unc_or_network_path(path: Path) -> bool:
 
 def detect_wsl_vm_working_set_bytes() -> int:
     """Inspect VmmemWSL held pages so WSL2 held RAM is not double-penalized (§6.3)."""
+    if os.name != "nt":
+        return 0
     total_ws = 0
-    for proc in psutil.process_iter(["name", "memory_info"]):
+    for proc in psutil.process_iter(["name"]):
         try:
             name = (proc.info.get("name") or "").lower()
             if "vmmem" in name:
-                mem = proc.info.get("memory_info")
-                if mem is not None:
-                    total_ws += int(getattr(mem, "wset", getattr(mem, "rss", 0)))
+                mem = proc.memory_info()
+                total_ws += int(getattr(mem, "wset", getattr(mem, "rss", 0)))
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
     return total_ws

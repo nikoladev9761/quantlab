@@ -42,9 +42,11 @@ def make_badge(text: str, tone: str = "muted") -> QLabel:
 
 
 def set_badge(lbl: QLabel | QPushButton, text: str, tone: str) -> None:
-    lbl.setText(text)
-    lbl.setProperty("tone", tone)
-    repolish(lbl)
+    if lbl.text() != text:
+        lbl.setText(text)
+    if lbl.property("tone") != tone:
+        lbl.setProperty("tone", tone)
+        repolish(lbl)
 
 
 def make_badge_button(text: str, tone: str = "muted") -> QPushButton:
