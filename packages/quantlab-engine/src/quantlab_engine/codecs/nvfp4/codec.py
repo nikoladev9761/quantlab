@@ -44,7 +44,9 @@ from quantlab_engine.codecs.base_helpers import (
     tensor_sha256,
 )
 from quantlab_engine.codecs.nvfp4.quantizer import (
+    NVFP4_GROUP_SIZE,
     assert_nvfp4_dir_matches_digests,
+    compute_layer_nvfp4_global_amax,
     compute_nvfp4_digests_in_ram,
     dequantize_tensor_nvfp4,
     is_nvfp4_quantizable_tensor,
@@ -269,7 +271,12 @@ class NVFP4Codec(QuantCodec):
                         continue
                     if name.endswith(packed_suffix):
                         stem = name[: -len(packed_suffix)]
-                        orig_shape = tuple(int(d) for d in raw_layer[f"{stem}.weight_shape"].tolist())
+                        shape_t = raw_layer.get(f"{stem}.weight_shape")
+                        orig_shape = (
+                            tuple(int(d) for d in shape_t.tolist())
+                            if shape_t is not None
+                            else (int(val.shape[0]), int(val.shape[1]) * 2)
+                        )
                         deq = dequantize_tensor_nvfp4(
                             val,
                             raw_layer[f"{stem}.weight_scale"],
@@ -289,31 +296,39 @@ class NVFP4Codec(QuantCodec):
         for gkey, weights in iter_safetensors_layers(model_dir, topo, cast_fp32_to_bf16=True):
             out_layer: dict[str, Any] = {}
             digests: dict[str, str] = {}
+            shared_amax = compute_layer_nvfp4_global_amax(weights, extra_ignore)
             for name, tensor in weights.items():
                 if is_nvfp4_quantizable_tensor(name, extra_ignore):
                     dev_t = tensor.to("cuda:0") if torch.cuda.is_available() else tensor
-                    packed, w_scale, g_scale, deq = quantize_tensor_nvfp4(dev_t)
+                    packed, w_scale, g_scale, deq = quantize_tensor_nvfp4(
+                        dev_t, global_amax_override=shared_amax.get(name)
+                    )
                     stem = name[: -len(".weight")]
                     p_cpu = packed.cpu()
                     s_cpu = w_scale.cpu()
                     g_cpu = g_scale.cpu()
-                    sh_cpu = torch.tensor(list(tensor.shape), dtype=torch.int64)
                     p_dig = tensor_sha256(p_cpu)
                     s_dig = tensor_sha256(s_cpu)
                     g_dig = tensor_sha256(g_cpu)
-                    sh_dig = tensor_sha256(sh_cpu)
+                    has_shape = tensor.ndim >= 2 and int(tensor.shape[-1]) % NVFP4_GROUP_SIZE != 0
+                    sh_dig = (
+                        tensor_sha256(torch.tensor(list(tensor.shape), dtype=torch.int64))
+                        if has_shape
+                        else None
+                    )
                     if expected and (
                         expected.get(f"{stem}.weight_packed") != p_dig
                         or expected.get(f"{stem}.weight_scale") != s_dig
                         or expected.get(f"{stem}.weight_global_scale") != g_dig
-                        or expected.get(f"{stem}.weight_shape") != sh_dig
+                        or (sh_dig is not None and expected.get(f"{stem}.weight_shape") != sh_dig)
                     ):
                         raise GateIntegrityError(f"NVFP4 streaming digest drift at {name}")
                     out_layer[name] = deq.cpu()
                     digests[f"{stem}.weight_packed"] = p_dig
                     digests[f"{stem}.weight_scale"] = s_dig
                     digests[f"{stem}.weight_global_scale"] = g_dig
-                    digests[f"{stem}.weight_shape"] = sh_dig
+                    if sh_dig is not None:
+                        digests[f"{stem}.weight_shape"] = sh_dig
                 else:
                     digests[name] = tensor_sha256(tensor.cpu())
                     out_layer[name] = tensor.to(torch.bfloat16) if tensor.is_floating_point() else tensor
@@ -414,18 +429,26 @@ class NVFP4Codec(QuantCodec):
                 details="Missing NVFP4 uint8 packed weights or float8_e4m3fn micro-block scales",
             )
 
-        # Layer-streamed reconstruction on GPU and finite logit smoke check (F-13, F-16)
-        from quantlab_engine.eval_daemon.runtime_vllm import verify_artifact_with_vllm
-
-        vllm_res = verify_artifact_with_vllm(candidate_dir)
-        if vllm_res is not None:
-            return vllm_res
-
         topo: ModelTopology | None = ctx.metadata.get("topology")
         if topo is None:
             from quantlab_core.inspect import inspect_model_dir
 
             topo = inspect_model_dir(candidate_dir)
+
+        # Isolated vLLM sm_120 NVFP4 kernel & <=2% HF reference PPL agreement check (§3.4, M8)
+        from quantlab_engine.eval_daemon.runtime_vllm import verify_artifact_with_vllm
+
+        data_dir = ctx.metadata.get("data_dir")
+        vllm_res = verify_artifact_with_vllm(
+            candidate_dir,
+            hw=hw,
+            topo=topo,
+            codec=self,
+            codec_id=self.codec_id,
+            data_dir=Path(data_dir) if data_dir else None,
+        )
+        if vllm_res is not None:
+            return vllm_res
 
         from quantlab_engine.eval_daemon.daemon import (
             _hydrate_clean_model,

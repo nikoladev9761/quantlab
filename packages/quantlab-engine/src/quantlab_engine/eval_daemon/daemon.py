@@ -20,13 +20,22 @@ from quantlab_core.ir import (
 )
 from quantlab_core.ports import EvalPort, QuantCodec, RawCandidateHandle
 
+from quantlab_engine.arch_adapters import (
+    build_meta_model_from_config,
+    is_vision_or_projector_tensor,
+    pack_fused_moe_experts_for_state_dict,
+    remap_checkpoint_keys_for_model,
+)
 from quantlab_engine.codecs.base_helpers import (
     enforce_stage_vram_cap,
     iter_safetensors_layers,
     set_oom_score_adj,
 )
 from quantlab_engine.eval_daemon.item_distiller import distill_lm_eval_samples
-from quantlab_engine.eval_daemon.offload_planner import plan_eval_offload
+from quantlab_engine.eval_daemon.offload_planner import (
+    plan_eval_offload,
+    plan_multi_gpu_placement,
+)
 from quantlab_engine.eval_daemon.prefix_hflm import PrefixHFLM, enforce_no_tf32
 from quantlab_engine.eval_daemon.shm_dataset import SingleTaskShmStage
 
@@ -47,6 +56,7 @@ def assert_clean_module_hooks(model: object) -> None:
 
 def _find_decoder_layers(model: object) -> list[Any]:
     for path in (
+        ("model", "language_model", "layers"),
         ("model", "layers"),
         ("language_model", "model", "layers"),
         ("language_model", "layers"),
@@ -112,6 +122,17 @@ def _release_hydrated_model(model: object | None) -> None:
     _release_host_and_cuda_memory()
 
 
+def _linux_mem_available_bytes() -> int | None:
+    """Read live MemAvailable from /proc/meminfo on Linux/WSL2 (None elsewhere)."""
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def _attach_cpu_offload_hooks(
     model: object,
     layer_device_map: dict[int, str],
@@ -128,7 +149,13 @@ def _attach_cpu_offload_hooks(
 
     layers = _find_decoder_layers(model)
     cpu_dev = torch.device("cpu")
-    pin_ok = torch.cuda.is_available()
+    # Dynamically bound non-swappable pinned CUDA host memory so tight offloaded 14B/MoE
+    # runs never trigger WSL2 Linux OOM kills while duplicating tensors into pinned pages.
+    mem_avail = _linux_mem_available_bytes()
+    pin_budget = _MAX_PINNED_OFFLOAD_BYTES
+    if mem_avail is not None:
+        pin_budget = max(0, min(_MAX_PINNED_OFFLOAD_BYTES, mem_avail - 6 * (1024**3)))
+    pin_ok = torch.cuda.is_available() and pin_budget >= 512 * (1024**2)
     pinned_bytes = 0
     handles: list[Any] = []
     backing_dicts: list[dict[str, Any]] = []
@@ -137,7 +164,7 @@ def _attach_cpu_offload_hooks(
         nonlocal pin_ok, pinned_bytes
         cpu_t = t.detach().to(cpu_dev)
         nbytes = int(cpu_t.numel() * cpu_t.element_size())
-        if pin_ok and not cpu_t.is_pinned() and (pinned_bytes + nbytes) <= _MAX_PINNED_OFFLOAD_BYTES:
+        if pin_ok and not cpu_t.is_pinned() and (pinned_bytes + nbytes) <= pin_budget:
             try:
                 cpu_t = cpu_t.pin_memory()
                 pinned_bytes += nbytes
@@ -206,6 +233,82 @@ def _attach_cpu_offload_hooks(
     return handles
 
 
+def _attach_device_placement_hooks(
+    model: object,
+    layer_device_map: dict[int, str],
+    target_dev: Any,
+    *,
+    head_device: str | None = None,
+) -> list[Any]:
+    """Attach CPU offload and/or multi-GPU boundary transfer hooks AFTER clean-hook check (F-02, M8)."""
+    import torch
+
+    if not layer_device_map:
+        return []
+
+    handles: list[Any] = []
+    # 1. Multi-GPU boundary hooks: ensure inputs/kwargs land on each layer's assigned CUDA device
+    cuda_devs = {d for d in layer_device_map.values() if d.startswith("cuda")}
+    if len(cuda_devs) > 1 or (head_device and head_device != str(target_dev)):
+        layers = _find_decoder_layers(model)
+        for idx, dev_str in sorted(layer_device_map.items()):
+            if not dev_str.startswith("cuda") or idx < 0 or idx >= len(layers):
+                continue
+            ldev = torch.device(dev_str)
+
+            def _gpu_move_pre(
+                _mod: Any,
+                args: tuple[Any, ...],
+                kwargs: dict[str, Any],
+                _ldev: Any = ldev,
+            ):
+                return _move_tensors_to_device(args, _ldev), _move_tensors_to_device(kwargs, _ldev)
+
+            handles.append(layers[idx].register_forward_pre_hook(_gpu_move_pre, with_kwargs=True))
+
+        if head_device and head_device.startswith("cuda"):
+            hdev = torch.device(head_device)
+            for path in (
+                ("model", "language_model", "norm"),
+                ("model", "norm"),
+                ("language_model", "model", "norm"),
+                ("lm_head",),
+            ):
+                cur: Any = model
+                for attr in path:
+                    cur = getattr(cur, attr, None)
+                    if cur is None:
+                        break
+                if cur is not None and hasattr(cur, "register_forward_pre_hook"):
+
+                    def _head_pre(
+                        _mod: Any,
+                        args: tuple[Any, ...],
+                        kwargs: dict[str, Any],
+                        _hdev: Any = hdev,
+                    ):
+                        return _move_tensors_to_device(args, _hdev), _move_tensors_to_device(
+                            kwargs, _hdev
+                        )
+
+                    handles.append(cur.register_forward_pre_hook(_head_pre, with_kwargs=True))
+
+    # 2. CPU-offloaded layer hooks (stream layer weights CPU -> target_dev on demand)
+    cpu_handles = _attach_cpu_offload_hooks(model, layer_device_map, target_dev)
+    if handles:
+        prev_cleanup = getattr(model, "_quantlab_offload_cleanup", None)
+
+        def _combined_cleanup() -> None:
+            for h in handles:
+                h.remove()
+            handles.clear()
+            if callable(prev_cleanup):
+                prev_cleanup()
+
+        model._quantlab_offload_cleanup = _combined_cleanup  # type: ignore[attr-defined]
+    return handles + cpu_handles
+
+
 def _apply_layer_weights_into_meta_model(
     model: object,
     tensors: dict[str, object],
@@ -213,16 +316,30 @@ def _apply_layer_weights_into_meta_model(
     target_device: object,
     target_dtype: object,
     layer_device_map: dict[int, str] | None = None,
+    head_device: object | None = None,
+    expected_keys: set[str] | frozenset[str] | None = None,
 ) -> None:
     import re
 
     import torch
 
+    prepared = tensors
+    if expected_keys:
+        prepared = remap_checkpoint_keys_for_model(prepared, expected_keys)
+        prepared = pack_fused_moe_experts_for_state_dict(prepared, expected_keys)
+
     layer_re = re.compile(r"(?:^|\.)(?:layers|h|blocks)\.(\d+)\.")
     casted: dict[str, object] = {}
-    for k, v in tensors.items():
+    for k, v in prepared.items():
         dev = target_device
-        if layer_device_map is not None:
+        if is_vision_or_projector_tensor(k):
+            dev = target_device
+        elif head_device is not None and (
+            k == "lm_head.weight"
+            or k.endswith((".norm.weight", ".norm.bias", ".ln_f.weight", ".ln_f.bias"))
+        ):
+            dev = head_device
+        elif layer_device_map is not None:
             m = layer_re.search(k)
             if m is not None and int(m.group(1)) in layer_device_map:
                 dev = torch.device(layer_device_map[int(m.group(1))])
@@ -243,19 +360,27 @@ def _hydrate_clean_model(
     dtype_str: str,
     weight_batches: object,
     layer_device_map: dict[int, str] | None = None,
+    head_device: str | None = None,
 ) -> object:
     """Instantiate fresh skeleton on 'meta' and stream weights layer-by-layer (zero hook bleed)."""
     import torch
-    from transformers import AutoConfig, AutoModelForCausalLM
+    from transformers import AutoConfig
 
     target_dtype = torch.float32 if dtype_str == "float32" else torch.bfloat16
     target_dev = torch.device(device if torch.cuda.is_available() else "cpu")
+    eff_head_dev = (
+        torch.device(head_device)
+        if (head_device and torch.cuda.is_available())
+        else None
+    )
 
     cfg = AutoConfig.from_pretrained(str(model_dir), local_files_only=True)
     with torch.device("meta"):
-        model = AutoModelForCausalLM.from_config(cfg, attn_implementation="eager")
+        model = build_meta_model_from_config(cfg, attn_implementation="eager")
 
-    for batch in weight_batches:
+    expected_keys = {k for k, _ in model.named_parameters()} | {k for k, _ in model.named_buffers()}
+
+    for b_idx, batch in enumerate(weight_batches):
         tensors = batch.tensors if hasattr(batch, "tensors") else batch[1]
         _apply_layer_weights_into_meta_model(
             model,
@@ -263,23 +388,65 @@ def _hydrate_clean_model(
             target_device=target_dev,
             target_dtype=target_dtype,
             layer_device_map=layer_device_map,
+            head_device=eff_head_dev,
+            expected_keys=expected_keys,
         )
+        if isinstance(tensors, dict):
+            tensors.clear()
+        del batch, tensors
+        if layer_device_map and (b_idx % 4 == 3):
+            gc.collect()
+            if sys.platform.startswith("linux"):
+                try:
+                    ctypes.CDLL("libc.so.6").malloc_trim(0)
+                except OSError:
+                    pass
 
     # Ensure rotary buffers and any unmaterialized non-persistent buffers live cleanly on target_dev
-    for attr_name in ("model", "language_model"):
-        sub = getattr(model, attr_name, None)
-        if sub is None:
-            continue
-        inner = getattr(sub, "model", sub)
-        if hasattr(inner, "rotary_emb"):
-            rotary_cls = type(inner.rotary_emb)
-            inner.rotary_emb = rotary_cls(config=cfg).to(target_dev)
+    text_cfg = getattr(cfg, "text_config", cfg)
+    for path in (
+        ("model", "language_model"),
+        ("model",),
+        ("language_model", "model"),
+        ("language_model",),
+    ):
+        sub: Any = model
+        for attr in path:
+            sub = getattr(sub, attr, None)
+            if sub is None:
+                break
+        if sub is not None and hasattr(sub, "rotary_emb"):
+            rotary_cls = type(sub.rotary_emb)
+            sub.rotary_emb = rotary_cls(config=text_cfg).to(target_dev)
+
+    # Materialize any non-persistent vision rotary buffers cleanly (e.g. Qwen2.5-VL visual.rotary_emb)
+    vis_sub = getattr(getattr(model, "model", None), "visual", None) or getattr(model, "visual", None)
+    if vis_sub is not None:
+        vis_cfg = getattr(cfg, "vision_config", None)
+        for rot_attr in ("rotary_pos_emb", "rotary_emb"):
+            rot_mod = getattr(vis_sub, rot_attr, None)
+            if rot_mod is not None and any(b.is_meta for _, b in rot_mod.named_buffers()):
+                vis_rot_cls = type(rot_mod)
+                try:
+                    setattr(vis_sub, rot_attr, vis_rot_cls(config=vis_cfg).to(target_dev))
+                except TypeError:
+                    dim = int(
+                        getattr(vis_cfg, "hidden_size", 1280)
+                        // max(1, getattr(vis_cfg, "num_heads", 16))
+                        // 2
+                    )
+                    setattr(vis_sub, rot_attr, vis_rot_cls(dim).to(target_dev))
 
     if topo.arch.tie_word_embeddings:
         lm_head = getattr(model, "lm_head", None)
         lm_w = getattr(lm_head, "weight", None)
         if lm_w is None or getattr(lm_w, "is_meta", False):
             model.tie_weights()
+            lm_w_after = getattr(lm_head, "weight", None)
+            if lm_head is not None and (lm_w_after is None or getattr(lm_w_after, "is_meta", False)):
+                emb_mod = model.get_input_embeddings()
+                if emb_mod is not None and hasattr(emb_mod, "weight") and not emb_mod.weight.is_meta:
+                    lm_head.weight = emb_mod.weight
 
     # Final safety pass: ensure zero residual meta tensors (e.g. tied lm_head if omitted)
     for pname, param in model.named_parameters():
@@ -289,7 +456,12 @@ def _hydrate_clean_model(
     model.eval()
     assert_clean_module_hooks(model)
     if layer_device_map:
-        _attach_cpu_offload_hooks(model, layer_device_map, target_dev)
+        _attach_device_placement_hooks(
+            model,
+            layer_device_map,
+            target_dev,
+            head_device=head_device,
+        )
     return model
 
 
@@ -405,6 +577,27 @@ class PersistentEvalDaemon(EvalPort):
             del hflm
         return merged
 
+    def _plan_placement(self, topo: ModelTopology) -> tuple[str, str, dict[int, str], str | None]:
+        """Resolve (device, eval_dtype, layer_device_map, head_device) supporting 1-GPU & multi-GPU."""
+        import torch
+
+        plan = plan_eval_offload(
+            topo,
+            self.hardware,
+            force_dtype=self.force_dtype,
+            extra_cpu_offload_fraction=self.extra_cpu_offload_fraction,
+        )
+        n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        if n_gpus > 1 and plan.offloaded_bytes > 0 and self.extra_cpu_offload_fraction <= 0.0:
+            mgpu = plan_multi_gpu_placement(
+                topo,
+                self.hardware,
+                num_gpus=n_gpus,
+                force_dtype=self.force_dtype,
+            )
+            return mgpu.embed_device, mgpu.eval_dtype, mgpu.layer_device_map, mgpu.head_device
+        return plan.device, plan.eval_dtype, plan.layer_device_map, None
+
     def evaluate_baseline(
         self,
         model_source: str,
@@ -417,20 +610,16 @@ class PersistentEvalDaemon(EvalPort):
         import torch
 
         model_dir = Path(model_source)
-        plan = plan_eval_offload(
-            topo,
-            self.hardware,
-            force_dtype=self.force_dtype,
-            extra_cpu_offload_fraction=self.extra_cpu_offload_fraction,
-        )
+        dev_str, eval_dtype, layer_dmap, head_dev = self._plan_placement(topo)
         weight_stream = iter_safetensors_layers(model_dir, topo, cast_fp32_to_bf16=True)
         model = _hydrate_clean_model(
             model_dir,
             topo,
-            device=plan.device,
-            dtype_str=plan.eval_dtype,
+            device=dev_str,
+            dtype_str=eval_dtype,
             weight_batches=weight_stream,
-            layer_device_map=plan.layer_device_map,
+            layer_device_map=layer_dmap,
+            head_device=head_dev,
         )
         try:
             out = self._run_lm_eval_on_model(
@@ -438,7 +627,7 @@ class PersistentEvalDaemon(EvalPort):
                 model_dir,
                 tasks,
                 limit=limit,
-                target_device=plan.device if torch.cuda.is_available() else "cpu",
+                target_device=dev_str if torch.cuda.is_available() else "cpu",
             )
             if doc_ids_by_task:
                 for tname, allowed_ids in doc_ids_by_task.items():
@@ -467,22 +656,18 @@ class PersistentEvalDaemon(EvalPort):
         import torch
 
         model_dir = Path(topo.source_path)
-        plan = plan_eval_offload(
-            topo,
-            self.hardware,
-            force_dtype=self.force_dtype,
-            extra_cpu_offload_fraction=self.extra_cpu_offload_fraction,
-        )
+        dev_str, eval_dtype, layer_dmap, head_dev = self._plan_placement(topo)
         weight_stream = codec.stream_reference_weights(candidate, topo)
         model = _hydrate_clean_model(
             model_dir,
             topo,
-            device=plan.device,
-            dtype_str=plan.eval_dtype,
+            device=dev_str,
+            dtype_str=eval_dtype,
             weight_batches=weight_stream,
-            layer_device_map=plan.layer_device_map,
+            layer_device_map=layer_dmap,
+            head_device=head_dev,
         )
-        eff_dev = plan.device if torch.cuda.is_available() else "cpu"
+        eff_dev = dev_str if torch.cuda.is_available() else "cpu"
         aborted_after: str | None = None
         collected: dict[str, list[PerItemOutcome]] = {}
         try:
@@ -602,22 +787,18 @@ class PersistentEvalDaemon(EvalPort):
         """Evaluate an already-persisted artifact directory via REPRODUCE/eval-candidate path."""
         import torch
 
-        plan = plan_eval_offload(
-            topo,
-            self.hardware,
-            force_dtype=self.force_dtype,
-            extra_cpu_offload_fraction=self.extra_cpu_offload_fraction,
-        )
+        dev_str, eval_dtype, layer_dmap, head_dev = self._plan_placement(topo)
         weight_stream = codec.stream_reference_weights(artifact_dir, topo)
         model = _hydrate_clean_model(
             model_dir,
             topo,
-            device=plan.device,
-            dtype_str=plan.eval_dtype,
+            device=dev_str,
+            dtype_str=eval_dtype,
             weight_batches=weight_stream,
-            layer_device_map=plan.layer_device_map,
+            layer_device_map=layer_dmap,
+            head_device=head_dev,
         )
-        eff_dev = plan.device if torch.cuda.is_available() else "cpu"
+        eff_dev = dev_str if torch.cuda.is_available() else "cpu"
         samples_by_task = (
             {
                 t: sorted(int(d) for d in doc_ids_by_task[t])

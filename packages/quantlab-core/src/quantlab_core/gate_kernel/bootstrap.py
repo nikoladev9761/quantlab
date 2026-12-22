@@ -32,10 +32,13 @@ def _stratified_bootstrap_ratios(
             continue
         b_tot += float(np.sum(b_arr))
         c_tot += float(np.sum(c_arr))
-        # Stratified paired resampling within each stratum
-        idx = rng.integers(0, m, size=(n_resamples, m))
-        b_sum_boot += np.sum(b_arr[idx], axis=1)
-        c_sum_boot += np.sum(c_arr[idx], axis=1)
+        # Stratified paired resampling within each stratum (chunked to cap peak RAM <= ~200 MB)
+        chunk_rows = max(1, min(n_resamples, 1000))
+        for start in range(0, n_resamples, chunk_rows):
+            end = min(start + chunk_rows, n_resamples)
+            idx = rng.integers(0, m, size=(end - start, m), dtype=np.int32)
+            b_sum_boot[start:end] += np.sum(b_arr[idx], axis=1)
+            c_sum_boot[start:end] += np.sum(c_arr[idx], axis=1)
 
     b_mean = b_tot / total_n
     c_mean = c_tot / total_n

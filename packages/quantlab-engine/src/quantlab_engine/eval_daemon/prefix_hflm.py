@@ -50,6 +50,17 @@ class PrefixHFLM(HFLM):
         finally:
             self.batch_size_per_gpu = orig_bs
 
+    def _resolve_text_backbone(self) -> tuple[Any, Any]:
+        """Resolve text transformer backbone and lm_head across both CausalLM and Multimodal VLMs."""
+        outer = getattr(self.model, "model", None)
+        lm_head = getattr(self.model, "lm_head", None)
+        if outer is not None and hasattr(outer, "language_model"):
+            return outer.language_model, lm_head
+        if outer is None and hasattr(self.model, "language_model"):
+            lm = self.model.language_model
+            return getattr(lm, "model", lm), getattr(lm, "lm_head", lm_head)
+        return outer, lm_head
+
     def _forward_last_token_logits(
         self,
         *,
@@ -59,8 +70,7 @@ class PrefixHFLM(HFLM):
         use_cache: bool,
     ) -> tuple[torch.Tensor, Any]:
         """Compute logits ONLY at each sequence's final real stem token (avoids [B, L, V] OOM)."""
-        backbone = getattr(self.model, "model", None)
-        lm_head = getattr(self.model, "lm_head", None)
+        backbone, lm_head = self._resolve_text_backbone()
         cur_b = len(stem_lens)
         if backbone is not None and lm_head is not None and callable(lm_head):
             kwargs: dict[str, Any] = {
@@ -77,6 +87,9 @@ class PrefixHFLM(HFLM):
                 [sl - 1 for sl in stem_lens], dtype=torch.long, device=hidden.device
             )
             selected_h = hidden[idx_rows, idx_cols, :]
+            head_w = getattr(lm_head, "weight", None)
+            if head_w is not None and selected_h.device != head_w.device:
+                selected_h = selected_h.to(head_w.device)
             last_logits = lm_head(selected_h)
             return last_logits, getattr(base_out, "past_key_values", None)
 
@@ -285,8 +298,7 @@ class PrefixHFLM(HFLM):
                     mask_4d[b, 0, cursor:max_q, 0] = 0.0
                 batch_offsets.append(offsets)
 
-            backbone = getattr(self.model, "model", None)
-            lm_head = getattr(self.model, "lm_head", None)
+            backbone, lm_head = self._resolve_text_backbone()
             if backbone is not None and lm_head is not None and callable(lm_head):
                 cont_hidden = backbone(
                     input_ids=concat_ids,
@@ -297,9 +309,13 @@ class PrefixHFLM(HFLM):
                     return_dict=True,
                 ).last_hidden_state
                 del past_kv
+                head_w = getattr(lm_head, "weight", None)
                 for b, offsets in enumerate(batch_offsets):
                     valid_q = total_qs[b]
-                    c_logits_b = lm_head(cont_hidden[b, :valid_q, :])
+                    slice_h = cont_hidden[b, :valid_q, :]
+                    if head_w is not None and slice_h.device != head_w.device:
+                        slice_h = slice_h.to(head_w.device)
+                    c_logits_b = lm_head(slice_h)
                     c_lp = F.log_softmax(c_logits_b, dim=-1, dtype=self.softmax_dtype)
                     c_greedy = c_lp.argmax(dim=-1)
                     s_lp = stem_last_lps[b]

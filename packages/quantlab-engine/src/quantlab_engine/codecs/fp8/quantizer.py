@@ -240,7 +240,20 @@ def quantize_fp8_to_dir(
     import torch
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    ignore = list(ignore_list or ["lm_head", "re:.*embed_tokens.*", "re:.*norm.*"])
+    base_ignore = [
+        "lm_head",
+        "re:.*embed_tokens.*",
+        "re:.*norm.*",
+        "re:.*router.*",
+        r"re:.*\.mlp\.gate$",
+        "re:.*shared_expert_gate.*",
+        "re:.*visual.*",
+        "re:.*vision_tower.*",
+        "re:.*vision_model.*",
+        "re:.*multi_modal_projector.*",
+        "re:.*mm_projector.*",
+    ]
+    ignore = list(dict.fromkeys([*base_ignore, *(ignore_list or ())]))
     copied_digests = copy_model_non_weight_files(model_dir, out_dir)
 
     if use_model_free_ptq and (transform is None or transform.kind == "none"):

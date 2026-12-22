@@ -12,6 +12,10 @@ import numpy as np
 from quantlab_core.ir.topology import HardwareProfile, ModelTopology
 from quantlab_core.ports.codec import SharedModelAssets
 
+from quantlab_engine.arch_adapters import (
+    build_meta_model_from_config,
+    pack_fused_moe_experts_for_state_dict,
+)
 from quantlab_engine.cache import ProfilerCache, compute_calib_sha256
 from quantlab_engine.calib import (
     load_default_calibration_texts,
@@ -120,6 +124,13 @@ def _strip_prefix(state_dict: dict[str, Any], prefix: str) -> dict[str, Any]:
 
 def _resolve_language_backbone(meta_model: Any) -> tuple[Any, Any, Any, Any, str]:
     """Resolve (core_model, layers, norm_mod, lm_head, layer_prefix) across CausalLM & VLM models (F-17)."""
+    outer_model = getattr(meta_model, "model", None)
+    if outer_model is not None and hasattr(outer_model, "language_model"):
+        lm = outer_model.language_model
+        inner = getattr(lm, "model", lm)
+        if hasattr(inner, "layers"):
+            lm_head = getattr(lm, "lm_head", getattr(meta_model, "lm_head", None))
+            return inner, inner.layers, getattr(inner, "norm", None), lm_head, "model.layers."
     if hasattr(meta_model, "language_model"):
         lm = meta_model.language_model
         inner = getattr(lm, "model", lm)
@@ -174,7 +185,7 @@ class UnifiedModelProfiler:
     ) -> SharedModelAssets:
         import torch
         from torch import nn
-        from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+        from transformers import AutoConfig, AutoTokenizer
 
         eff_data_dir = data_dir if data_dir is not None else self.data_dir
         # Production defaults: 128 x 512; lightweight defaults only when test_mode=True
@@ -283,7 +294,7 @@ class UnifiedModelProfiler:
 
         cfg = AutoConfig.from_pretrained(str(model_dir), local_files_only=True)
         with torch.device("meta"):
-            meta_model = AutoModelForCausalLM.from_config(cfg, attn_implementation="eager")
+            meta_model = build_meta_model_from_config(cfg, attn_implementation="eager")
 
         core_model, layers, norm_mod, lm_head, layer_prefix_base = _resolve_language_backbone(meta_model)
         rotary_emb = None
@@ -376,6 +387,10 @@ class UnifiedModelProfiler:
                                 prefix = wk[: h_pos + len(f".h.{layer_idx}.")]
                                 break
                         sub_sd = _strip_prefix(weights, prefix)
+                        layer_param_keys = {k for k, _ in layer_mod.named_parameters()} | {
+                            k for k, _ in layer_mod.named_buffers()
+                        }
+                        sub_sd = pack_fused_moe_experts_for_state_dict(sub_sd, layer_param_keys)
                         layer_mod.load_state_dict(sub_sd, strict=False, assign=True)
                         layer_mod.to(device=device, dtype=work_dtype)
                         layer_mod.eval()
@@ -383,6 +398,28 @@ class UnifiedModelProfiler:
                         # Active valid-token mask shared with forward hooks (excludes PAD tokens!)
                         active_valid_mask: list[Any] = [None]
                         handles = []
+
+                        def _record_stats(proj_full_name: str, x_2d: Any) -> None:
+                            if int(x_2d.shape[0]) == 0:
+                                return
+                            x_abs = x_2d.abs()
+                            sq = (x_2d * x_2d).sum(dim=0).cpu()
+                            mx = x_abs.amax(dim=0).cpu()
+                            batch_q999 = torch.quantile(x_abs, 0.999, dim=0).cpu()
+                            if proj_full_name not in global_sum_sq:
+                                global_sum_sq[proj_full_name] = sq
+                                global_tok_count[proj_full_name] = int(x_2d.shape[0])
+                                global_abs_max[proj_full_name] = mx
+                                global_q999_sum[proj_full_name] = batch_q999
+                                global_q999_batches[proj_full_name] = 1
+                            else:
+                                global_sum_sq[proj_full_name] += sq
+                                global_tok_count[proj_full_name] += int(x_2d.shape[0])
+                                global_abs_max[proj_full_name] = torch.maximum(
+                                    global_abs_max[proj_full_name], mx
+                                )
+                                global_q999_sum[proj_full_name] += batch_q999
+                                global_q999_batches[proj_full_name] += 1
 
                         def _make_hook(
                             proj_full_name: str,
@@ -393,26 +430,51 @@ class UnifiedModelProfiler:
                                 vm = _active_mask[0]
                                 if vm is not None and int(vm.numel()) == int(x.shape[0]):
                                     x = x[vm]
-                                if int(x.shape[0]) == 0:
+                                _record_stats(proj_full_name, x)
+
+                            return _hook
+
+                        def _make_fused_experts_hook(
+                            experts_sub_name: str,
+                            _prefix: str = prefix,
+                            _active_mask: list[Any] = active_valid_mask,
+                        ):
+                            def _hook(mod: Any, inp: tuple[Any, ...], _out: Any) -> None:
+                                if not inp or not torch.is_tensor(inp[0]):
                                     return
-                                x_abs = x.abs()
-                                sq = (x * x).sum(dim=0).cpu()
-                                mx = x_abs.amax(dim=0).cpu()
-                                batch_q999 = torch.quantile(x_abs, 0.999, dim=0).cpu()
-                                if proj_full_name not in global_sum_sq:
-                                    global_sum_sq[proj_full_name] = sq
-                                    global_tok_count[proj_full_name] = int(x.shape[0])
-                                    global_abs_max[proj_full_name] = mx
-                                    global_q999_sum[proj_full_name] = batch_q999
-                                    global_q999_batches[proj_full_name] = 1
+                                x_all = inp[0].detach().reshape(-1, inp[0].shape[-1])
+                                vm = _active_mask[0]
+                                num_exp = int(getattr(mod, "num_experts", mod.gate_up_proj.shape[0]))
+                                top_k_index = inp[1] if len(inp) >= 2 and torch.is_tensor(inp[1]) else None
+                                x_valid = (
+                                    x_all[vm]
+                                    if vm is not None and int(vm.numel()) == int(x_all.shape[0])
+                                    else x_all
+                                )
+                                if int(x_valid.shape[0]) == 0:
+                                    return
+                                x_valid_f32 = x_valid.float()
+                                gu_w = mod.gate_up_proj.detach()
+                                act_fn = getattr(mod, "act_fn", torch.nn.functional.silu)
+                                if top_k_index is not None:
+                                    tk = top_k_index.detach().reshape(-1, top_k_index.shape[-1])
+                                    if vm is not None and int(vm.numel()) == int(tk.shape[0]):
+                                        tk = tk[vm]
+                                    for e_idx in range(num_exp):
+                                        hit_rows = (tk == e_idx).any(dim=-1).nonzero(as_tuple=False).reshape(-1)
+                                        x_e = x_valid[hit_rows] if int(hit_rows.numel()) > 0 else x_valid[: min(8, int(x_valid.shape[0]))]
+                                        x_e_f32 = x_e.float()
+                                        base = f"{_prefix}{experts_sub_name}.{e_idx}"
+                                        _record_stats(f"{base}.gate_proj.weight", x_e_f32)
+                                        _record_stats(f"{base}.up_proj.weight", x_e_f32)
+                                        g_out, u_out = torch.nn.functional.linear(x_e, gu_w[e_idx]).chunk(2, dim=-1)
+                                        mid = (act_fn(g_out) * u_out).float()
+                                        _record_stats(f"{base}.down_proj.weight", mid)
                                 else:
-                                    global_sum_sq[proj_full_name] += sq
-                                    global_tok_count[proj_full_name] += int(x.shape[0])
-                                    global_abs_max[proj_full_name] = torch.maximum(
-                                        global_abs_max[proj_full_name], mx
-                                    )
-                                    global_q999_sum[proj_full_name] += batch_q999
-                                    global_q999_batches[proj_full_name] += 1
+                                    for e_idx in range(num_exp):
+                                        base = f"{_prefix}{experts_sub_name}.{e_idx}"
+                                        _record_stats(f"{base}.gate_proj.weight", x_valid_f32)
+                                        _record_stats(f"{base}.up_proj.weight", x_valid_f32)
 
                             return _hook
 
@@ -420,6 +482,10 @@ class UnifiedModelProfiler:
                             if isinstance(sub_mod, nn.Linear):
                                 full_name = f"{prefix}{sub_name}.weight"
                                 handles.append(sub_mod.register_forward_hook(_make_hook(full_name)))
+                            elif hasattr(sub_mod, "gate_up_proj") and hasattr(sub_mod, "down_proj"):
+                                handles.append(
+                                    sub_mod.register_forward_hook(_make_fused_experts_hook(sub_name))
+                                )
 
                         for b_idx in range(len(calib_slab)):
                             batch_cpu = calib_slab.get_batch(b_idx)

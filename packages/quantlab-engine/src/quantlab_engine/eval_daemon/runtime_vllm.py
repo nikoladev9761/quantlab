@@ -294,6 +294,15 @@ def verify_artifact_with_vllm(
             )
         ]
         err_tail = (" | ".join(err_lines[-6:]))[-600:] if err_lines else combined[-600:]
+        if (
+            cpu_offload_gb > 0.0
+            and "moe_wna16_marlin_gemm" in combined
+            and "is not on GPU" in combined
+        ):
+            # Upstream vLLM MoE Marlin WNA16 kernel does not support cpu_offload_gb > 0 on
+            # single-GPU hosts where an 8-bit MoE artifact exceeds VRAM; fall back to bounded
+            # PyTorch/HF GPU verification cleanly.
+            return None
         if fp8_warn_only:
             return RuntimeCheckResult(
                 passed=True,

@@ -13,7 +13,12 @@ import numpy as np
 from quantlab_core.ir import GateIntegrityError, ModelTopology, TensorQuantOption
 from quantlab_core.ports import SharedModelAssets
 
-from quantlab_engine.arch_adapters import is_moe_router_tensor, is_vision_or_projector_tensor
+from quantlab_engine.arch_adapters import (
+    build_meta_model_from_config,
+    is_moe_router_tensor,
+    is_vision_or_projector_tensor,
+    pack_fused_moe_experts_for_state_dict,
+)
 from quantlab_engine.codecs.base_helpers import (
     ShardedSafetensorsWriter,
     copy_model_non_weight_files,
@@ -33,7 +38,9 @@ AWQ_IGNORE_SUBSTRINGS: tuple[str, ...] = (
 # Bounded <= 4 GiB shard size so persist_artifact() never accumulates huge shards in RAM (F-13)
 MAX_SHARD_BYTES = 4 * 1024 * 1024 * 1024
 _LAYER_PREFIX_RE = re.compile(r"^((?:.*?\.)?(?:layers|h|blocks)\.\d+\.)(.+)$")
-_EXPERT_PROJ_RE = re.compile(r"^((?:mlp\.)?experts\.\d+\.)(gate_proj|up_proj|down_proj)\.weight$")
+_EXPERT_PROJ_RE = re.compile(
+    r"^((?:mlp\.)?(?:experts\.\d+|shared_expert)\.)(gate_proj|up_proj|down_proj)\.weight$"
+)
 
 
 @dataclass(frozen=True)
@@ -172,7 +179,7 @@ class _AWQActivationSlabRunner:
         max_act_tokens: int = _AWQ_MAX_ACT_TOKENS,
     ) -> None:
         import torch
-        from transformers import AutoConfig, AutoModelForCausalLM
+        from transformers import AutoConfig
 
         from quantlab_engine.profiler.activation_slab import (
             MAX_SLAB_BYTES,
@@ -222,7 +229,7 @@ class _AWQActivationSlabRunner:
 
         cfg = AutoConfig.from_pretrained(str(model_dir), local_files_only=True)
         with torch.device("meta"):
-            meta_model = AutoModelForCausalLM.from_config(cfg, attn_implementation="eager")
+            meta_model = build_meta_model_from_config(cfg, attn_implementation="eager")
         core_model, layers, _norm_mod, _lm_head, layer_prefix_base = _resolve_language_backbone(
             meta_model
         )
@@ -319,6 +326,10 @@ class _AWQActivationSlabRunner:
             return _hook
 
         sub_sd = _strip_prefix(dict(weights), prefix)
+        layer_param_keys = {k for k, _ in layer_mod.named_parameters()} | {
+            k for k, _ in layer_mod.named_buffers()
+        }
+        sub_sd = pack_fused_moe_experts_for_state_dict(sub_sd, layer_param_keys)
         try:
             with torch.inference_mode():
                 layer_mod.to_empty(device=self.device)
@@ -728,6 +739,9 @@ def prepare_folded_awq_layer(
                 learned[n] = _compute_awq_params_with_scale(mod_w[n], _opt(n), s_qkv, device=device)
 
     # 4. Coupled post_attention_layernorm -> (gate_proj, up_proj [+ MoE expert gate_proj/up_proj])
+    #    Skip folding into post_attention_layernorm when MoE routers share that norm output so
+    #    unquantized router weights remain bit-exact and routing logits are never distorted.
+    has_layer_router = any(is_moe_router_tensor(k) for k in mod_w)
     post_norm_w = f"{prefix}post_attention_layernorm.weight"
     post_norm_b = f"{prefix}post_attention_layernorm.bias"
     mlp_names = [f"{prefix}mlp.gate_proj.weight", f"{prefix}mlp.up_proj.weight"]
@@ -741,7 +755,11 @@ def prepare_folded_awq_layer(
     if mlp_present:
         if all(n in learned for n in mlp_present):
             s_mlp = learned[mlp_present[0]].awq_scale
-        elif post_norm_w in mod_w and mod_w[post_norm_w].shape[0] == mod_w[mlp_present[0]].shape[1]:
+        elif (
+            not has_layer_router
+            and post_norm_w in mod_w
+            and mod_w[post_norm_w].shape[0] == mod_w[mlp_present[0]].shape[1]
+        ):
             s_mlp = _search_coupled_awq_scale(
                 [(n, mod_w[n], _opt(n)) for n in mlp_present],
                 assets,
@@ -751,7 +769,12 @@ def prepare_folded_awq_layer(
         else:
             s_mlp = np.ones((int(mod_w[mlp_present[0]].shape[1]),), dtype=np.float32)
 
-        if post_norm_w in mod_w and mod_w[post_norm_w].shape[0] == s_mlp.shape[0] and not np.allclose(s_mlp, 1.0):
+        if (
+            not has_layer_router
+            and post_norm_w in mod_w
+            and mod_w[post_norm_w].shape[0] == s_mlp.shape[0]
+            and not np.allclose(s_mlp, 1.0)
+        ):
             _fold_upstream_div(mod_w, post_norm_w, post_norm_b if post_norm_b in mod_w else None, s_mlp)
         for n in mlp_present:
             if n not in learned:
@@ -825,7 +848,19 @@ def build_awq_quant_config(
         "quant_method": "compressed-tensors",
         "format": "pack-quantized",
         "quantization_status": "compressed",
-        "ignore": ["lm_head", "re:.*embed_tokens.*", "re:.*norm.*"],
+        "ignore": [
+            "lm_head",
+            "re:.*embed_tokens.*",
+            "re:.*norm.*",
+            "re:.*router.*",
+            r"re:.*\.mlp\.gate$",
+            "re:.*shared_expert_gate.*",
+            "re:.*visual.*",
+            "re:.*vision_tower.*",
+            "re:.*vision_model.*",
+            "re:.*multi_modal_projector.*",
+            "re:.*mm_projector.*",
+        ],
         "config_groups": config_groups,
     }
 

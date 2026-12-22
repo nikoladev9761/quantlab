@@ -1075,8 +1075,13 @@ class PipelineRunner:
                                 )
 
                     # Overlap CPU/disk staging & sealing (gpu_tokens=0) with next GPU track when
-                    # ShmBufferHandle already holds the verified bytes in /dev/shm (§6.2).
-                    if allow_async_publish and isinstance(handle, ShmBufferHandle):
+                    # ShmBufferHandle already holds verified bytes and native Linux has ample /dev/shm
+                    # headroom for two concurrent ShmBufferHandles without WSL2 9P ENOMEM pressure (§6.2).
+                    if (
+                        allow_async_publish
+                        and isinstance(handle, ShmBufferHandle)
+                        and not self.hardware.is_wsl2
+                    ):
                         pre_rt = (
                             codec.verify_runtime(handle.shm_dir, self.hardware, stage_ctx)
                             if enable_runtime_check

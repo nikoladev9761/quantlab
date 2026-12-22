@@ -70,7 +70,8 @@ def plan_eval_offload(
         if eval_bytes <= int(0.85 * v_use):
             base_gpu_layers = total_layers
         else:
-            usable_for_weights = max(0, int(0.75 * v_use) - int(topo.non_layer_bytes))
+            vram_weight_frac = 0.80 if topo.arch.num_attention_heads <= 24 else 0.75
+            usable_for_weights = max(0, int(vram_weight_frac * v_use) - int(topo.non_layer_bytes))
             base_gpu_layers = max(0, min(total_layers, usable_for_weights // per_layer))
         extra_offload_layers = math.ceil(total_layers * max(0.0, float(extra_cpu_offload_fraction)))
         gpu_layers = max(0, min(total_layers, base_gpu_layers - extra_offload_layers))

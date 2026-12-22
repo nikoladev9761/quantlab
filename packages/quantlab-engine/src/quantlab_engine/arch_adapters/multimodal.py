@@ -121,3 +121,55 @@ def verify_vision_weights_unchanged(
         if art_vision.get(key) != expected_sha:
             return False, len(src_vision)
     return True, len(src_vision)
+
+
+def build_meta_model_from_config(cfg: Any, *, attn_implementation: str = "eager") -> Any:
+    """Instantiate a meta-device HF model skeleton supporting both CausalLM and Multimodal VLMs."""
+    import transformers
+    from transformers import AutoModelForCausalLM
+
+    try:
+        return AutoModelForCausalLM.from_config(cfg, attn_implementation=attn_implementation)
+    except ValueError:
+        for auto_name in ("AutoModelForImageTextToText", "AutoModelForVision2Seq"):
+            auto_cls = getattr(transformers, auto_name, None)
+            if auto_cls is not None:
+                try:
+                    return auto_cls.from_config(cfg, attn_implementation=attn_implementation)
+                except ValueError:
+                    continue
+        raise
+
+
+def remap_checkpoint_keys_for_model(
+    tensors: dict[str, Any],
+    expected_keys: set[str] | frozenset[str],
+) -> dict[str, Any]:
+    """Remap HF VLM checkpoint keys to transformers 5.x nested parameter names when needed.
+
+    For example, Qwen2.5-VL checkpoints store ``visual.*`` and ``model.layers.*`` while
+    ``Qwen2_5_VLForConditionalGeneration`` in transformers 5.x nests them under
+    ``model.visual.*`` and ``model.language_model.layers.*``.
+    """
+    if not expected_keys:
+        return tensors
+    remapped: dict[str, Any] = {}
+    for k, v in tensors.items():
+        if k in expected_keys:
+            remapped[k] = v
+            continue
+        cand_model = f"model.{k}"
+        if cand_model in expected_keys:
+            remapped[cand_model] = v
+            continue
+        if k.startswith("model."):
+            cand_lm = f"model.language_model.{k[len('model.'):]}"
+            if cand_lm in expected_keys:
+                remapped[cand_lm] = v
+                continue
+        cand_outer_lm = f"language_model.{k}"
+        if cand_outer_lm in expected_keys:
+            remapped[cand_outer_lm] = v
+            continue
+        remapped[k] = v
+    return remapped

@@ -64,16 +64,28 @@ def stream_copy_dontneed(
     dst.parent.mkdir(parents=True, exist_ok=True)
     hasher = hashlib.sha256()
     total = 0
+    eff_chunk = max(1024 * 1024, int(chunk_bytes))
     with src.open("rb") as f_in, dst.open("wb") as f_out:
         in_fd = f_in.fileno()
         out_fd = f_out.fileno()
         in_off = 0
         out_off = 0
         while True:
-            buf = f_in.read(chunk_bytes)
+            buf = f_in.read(eff_chunk)
             if not buf:
                 break
-            f_out.write(buf)
+            try:
+                f_out.write(buf)
+            except OSError as exc:
+                if exc.errno != errno.ENOMEM:
+                    raise
+                # WSL2 9P / DrvFS can return ENOMEM on large single write() calls under memory
+                # pressure; flush in bounded 4 MiB sub-slices without failing the publish stage.
+                sub = 4 * 1024 * 1024
+                view = memoryview(buf)
+                for off in range(0, len(view), sub):
+                    f_out.write(view[off : off + sub])
+                eff_chunk = min(eff_chunk, sub)
             hasher.update(buf)
             n = len(buf)
             total += n
@@ -290,6 +302,23 @@ class ShardedSafetensorsWriter:
         return self.shard_paths
 
 
+_VISION_GROUP_PREFIXES: tuple[str, ...] = (
+    "vision_tower.",
+    "vision_model.",
+    "visual.",
+    "multi_modal_projector.",
+    "mm_projector.",
+    "vision_proj.",
+    "image_newline",
+    "vision_resampler.",
+)
+
+
+def _is_vision_tensor_name(name: str) -> bool:
+    low = name.lower()
+    return any(low.startswith(pref) or f".{pref}" in low for pref in _VISION_GROUP_PREFIXES)
+
+
 def iter_safetensors_dir_layers(
     model_dir: Path,
     *,
@@ -336,22 +365,27 @@ def iter_safetensors_dir_layers(
                 data_base + int(off0),
                 int(off1) - int(off0),
             )
-            m = layer_re.search(tname)
-            gkey = (
-                f"layer.{int(m.group(1)):04d}"
-                if m
-                else (
-                    "tail"
-                    if "lm_head" in tname or ("norm" in tname and "layers" not in tname)
-                    else "embed"
+            if _is_vision_tensor_name(tname):
+                gkey = "vision"
+            else:
+                m = layer_re.search(tname)
+                gkey = (
+                    f"layer.{int(m.group(1)):04d}"
+                    if m
+                    else (
+                        "tail"
+                        if "lm_head" in tname or ("norm" in tname and "layers" not in tname)
+                        else "embed"
+                    )
                 )
-            )
             groups.setdefault(gkey, []).append((tname, shard_path.name))
         shard_headers[shard_path.name] = entries
 
     ordered_keys: list[str] = []
     if "embed" in groups:
         ordered_keys.append("embed")
+    if "vision" in groups:
+        ordered_keys.append("vision")
     ordered_keys.extend(sorted(k for k in groups if k.startswith("layer.")))
     if "tail" in groups:
         ordered_keys.append("tail")
@@ -447,13 +481,26 @@ def iter_safetensors_layers(
 
     groups: dict[str, list[tuple[str, str]]] = {}
     for tmeta in topo.tensors:
-        m = layer_re.search(tmeta.name)
-        gkey = f"layer.{int(m.group(1)):04d}" if m else ("tail" if "lm_head" in tmeta.name or "norm" in tmeta.name and "layers" not in tmeta.name else "embed")
+        if _is_vision_tensor_name(tmeta.name):
+            gkey = "vision"
+        else:
+            m = layer_re.search(tmeta.name)
+            gkey = (
+                f"layer.{int(m.group(1)):04d}"
+                if m
+                else (
+                    "tail"
+                    if "lm_head" in tmeta.name or ("norm" in tmeta.name and "layers" not in tmeta.name)
+                    else "embed"
+                )
+            )
         groups.setdefault(gkey, []).append((tmeta.name, tmeta.shard_file))
 
     ordered_keys: list[str] = []
     if "embed" in groups:
         ordered_keys.append("embed")
+    if "vision" in groups:
+        ordered_keys.append("vision")
     ordered_keys.extend(sorted(k for k in groups if k.startswith("layer.")))
     if "tail" in groups:
         ordered_keys.append("tail")

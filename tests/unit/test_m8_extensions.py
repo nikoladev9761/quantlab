@@ -270,3 +270,99 @@ def test_multimodal_vlm_inspection_and_vision_projector_protection(tmp_path: Pat
     assert is_nvfp4_quantizable_tensor(lang_proj) is True
     assert is_fp8_quantizable_tensor(lang_proj) is True
     assert is_awq_quantizable_tensor(lang_proj) is True
+
+
+def test_qwen2_moe_and_qwen25_vl_arch_registry_and_key_remapping() -> None:
+    from quantlab_core.inspect.arch_registry import resolve_architecture
+    from quantlab_engine.arch_adapters import remap_checkpoint_keys_for_model
+
+    moe_arch = resolve_architecture(
+        {
+            "model_type": "qwen2_moe",
+            "hidden_size": 2048,
+            "intermediate_size": 5632,
+            "num_hidden_layers": 24,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 16,
+            "vocab_size": 151936,
+            "num_experts": 60,
+            "tie_word_embeddings": False,
+        }
+    )
+    assert moe_arch.arch_family == "qwen2_moe"
+    assert moe_arch.norm_kind == "rmsnorm"
+    assert moe_arch.gguf_arch == "qwen2moe"
+    assert moe_arch.is_moe is True
+    assert moe_arch.num_experts == 60
+
+    vl_arch = resolve_architecture(
+        {
+            "model_type": "qwen2_5_vl",
+            "hidden_size": 2048,
+            "intermediate_size": 11008,
+            "num_hidden_layers": 36,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "vocab_size": 151936,
+            "tie_word_embeddings": True,
+        }
+    )
+    assert vl_arch.arch_family == "qwen2_5_vl"
+    assert vl_arch.norm_kind == "rmsnorm"
+    assert vl_arch.num_hidden_layers == 36
+    assert vl_arch.tie_word_embeddings is True
+
+    # Nested text_config fallback (e.g., LLaVA / Gemma3-VL / Qwen3-VL)
+    nested_vl = resolve_architecture(
+        {
+            "model_type": "qwen2_5_vl",
+            "text_config": {
+                "hidden_size": 1024,
+                "intermediate_size": 2048,
+                "num_hidden_layers": 12,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 4,
+                "vocab_size": 32000,
+                "tie_word_embeddings": True,
+            },
+        }
+    )
+    assert nested_vl.hidden_size == 1024
+    assert nested_vl.num_hidden_layers == 12
+    assert nested_vl.tie_word_embeddings is True
+
+    # transformers 5.x Qwen2.5-VL checkpoint key remapping
+    expected = {
+        "model.visual.blocks.0.attn.qkv.weight",
+        "model.language_model.embed_tokens.weight",
+        "model.language_model.layers.0.self_attn.q_proj.weight",
+        "model.language_model.norm.weight",
+        "lm_head.weight",
+    }
+    remapped = remap_checkpoint_keys_for_model(
+        {
+            "visual.blocks.0.attn.qkv.weight": "v0",
+            "model.embed_tokens.weight": "e0",
+            "model.layers.0.self_attn.q_proj.weight": "q0",
+            "model.norm.weight": "n0",
+        },
+        expected,
+    )
+    assert remapped == {
+        "model.visual.blocks.0.attn.qkv.weight": "v0",
+        "model.language_model.embed_tokens.weight": "e0",
+        "model.language_model.layers.0.self_attn.q_proj.weight": "q0",
+        "model.language_model.norm.weight": "n0",
+    }
+
+
+def test_nvfp4_moe_ladder_never_splits_routed_experts_down_proj() -> None:
+    from quantlab_engine.solvers.weighted_ladder import _nvfp4_ignore_patterns
+
+    dense_ign = _nvfp4_ignore_patterns("NVFP4+edges_bf16", 24, is_moe=False)
+    assert "down_proj" in dense_ign
+
+    moe_ign = _nvfp4_ignore_patterns("NVFP4+edges_bf16", 24, is_moe=True)
+    assert "down_proj" not in moe_ign
+    assert "shared_expert.down_proj" in moe_ign
+    assert "layers.0." in moe_ign and "layers.23." in moe_ign

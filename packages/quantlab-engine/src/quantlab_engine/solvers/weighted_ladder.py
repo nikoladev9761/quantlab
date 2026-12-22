@@ -31,11 +31,30 @@ CODEC_LADDERS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _nvfp4_ignore_patterns(rung_id: str, num_layers: int) -> list[str]:
-    """Return blind structural ignore patterns for conservative NVFP4 fallback rungs."""
+def _nvfp4_ignore_patterns(rung_id: str, num_layers: int, *, is_moe: bool = False) -> list[str]:
+    """Return blind structural ignore patterns for conservative NVFP4 fallback rungs.
+
+    On MoE checkpoints, vLLM's FusedMoE requires all projections inside a routed-expert layer
+    (gate_proj, up_proj, down_proj) to share one quantization scheme; therefore MoE fallback
+    rungs protect whole sensitive decoder layers (plus shared_expert.down_proj / self_attn)
+    instead of selectively leaving only routed experts' down_proj unquantized.
+    """
     if rung_id == "NVFP4":
         return []
     last = f"layers.{max(0, num_layers - 1)}."
+    if is_moe:
+        if rung_id == "NVFP4+edges_bf16":
+            return ["shared_expert.down_proj", "layers.0.", "layers.1.", last]
+        if rung_id == "NVFP4+attn_bf16":
+            return ["self_attn", "shared_expert.down_proj", "layers.0.", "layers.1.", last]
+        if rung_id == "NVFP4+mlp_core":
+            edge_layers = [
+                f"layers.{i}."
+                for i in range(num_layers)
+                if i < num_layers // 4 or i >= (3 * num_layers) // 4
+            ]
+            return ["self_attn", "shared_expert.down_proj", *edge_layers]
+        return []
     if rung_id == "NVFP4+edges_bf16":
         return ["down_proj", "layers.0.", "layers.1.", last]
     if rung_id == "NVFP4+attn_bf16":
@@ -119,7 +138,11 @@ class WeightedLadderSolver(OptimizationSolver):
         if track.codec_id == "fp8":
             ignore = ["lm_head", "model.embed_tokens", "model.norm"]
         elif track.codec_id == "nvfp4":
-            ignore = _nvfp4_ignore_patterns(rung_id, ctx.topology.arch.num_hidden_layers)
+            ignore = _nvfp4_ignore_patterns(
+                rung_id,
+                ctx.topology.arch.num_hidden_layers,
+                is_moe=ctx.topology.arch.is_moe,
+            )
         else:
             ignore = []
         recipe = RecipeIR(
