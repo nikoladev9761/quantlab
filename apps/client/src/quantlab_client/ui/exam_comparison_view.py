@@ -201,8 +201,9 @@ class ExamComparisonViewWidget(QWidget):
 
         if view.has_original_exam and view.overall_original_score_10 is not None:
             self.orig_score_lbl.setText(f"{view.overall_original_score_10:.1f} / 10.0")
-            self.orig_score_lbl.setProperty("tone", "orig")
-            repolish(self.orig_score_lbl)
+            if self.orig_score_lbl.property("tone") != "orig":
+                self.orig_score_lbl.setProperty("tone", "orig")
+                repolish(self.orig_score_lbl)
             self.orig_sub_lbl.setText("Original baseline")
 
             delta = view.overall_optimized_score_10 - view.overall_original_score_10
@@ -246,8 +247,9 @@ class ExamComparisonViewWidget(QWidget):
                     self.table.setItem(r, col, item)
         else:
             self.orig_score_lbl.setText("— / 10")
-            self.orig_score_lbl.setProperty("tone", "dim")
-            repolish(self.orig_score_lbl)
+            if self.orig_score_lbl.property("tone") != "dim":
+                self.orig_score_lbl.setProperty("tone", "dim")
+                repolish(self.orig_score_lbl)
             self.orig_sub_lbl.setText("Pre-exam skipped")
             self.delta_badge.setVisible(False)
             self.overall_summary_label.setText(

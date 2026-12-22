@@ -266,6 +266,7 @@ class MainWindow(QMainWindow):
             self.stack.addWidget(page)
 
         self._nav_items: list[NavStepItem] = []
+        self._active_stack_widget: QWidget | None = None
         self._rebuild_sidebar()
         self.stack.currentChanged.connect(self._on_stack_changed)
 
@@ -339,7 +340,7 @@ class MainWindow(QMainWindow):
         row.addWidget(self.status_right)
         return bar
 
-    def _rebuild_sidebar(self) -> None:
+    def _rebuild_sidebar(self, *, sync_highlight: bool = True) -> None:
         self._nav_items.clear()
         while self._nav_steps_host.count():
             item = self._nav_steps_host.takeAt(0)
@@ -379,7 +380,8 @@ class MainWindow(QMainWindow):
             self._nav_items.append(nav_item)
             self._nav_steps_host.addWidget(nav_item)
 
-        self._sync_sidebar_highlight()
+        if sync_highlight:
+            self._sync_sidebar_highlight()
 
     def _sync_sidebar_highlight(self) -> None:
         cur = self.stack.currentWidget()
@@ -400,13 +402,12 @@ class MainWindow(QMainWindow):
 
     def _on_stack_changed(self, _index: int) -> None:
         cur = self.stack.currentWidget()
-        for i in range(self.stack.count()):
-            w = self.stack.widget(i)
-            if w is cur:
-                w.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-            else:
-                w.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
-        self.stack.adjustSize()
+        prev = self._active_stack_widget
+        if prev is not None and prev is not cur:
+            prev.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        if cur is not None:
+            cur.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._active_stack_widget = cur
         self.stack.updateGeometry()
         self._scroll.verticalScrollBar().setValue(0)
         self._sync_sidebar_highlight()
@@ -417,10 +418,12 @@ class MainWindow(QMainWindow):
             return
         # Match mockup sidebar transition: once user gets past 'Select Model', switch to Regular Launch sidebar (with Settings)
         if self._onboarding_mode and target_id not in ("wizard_key", "wizard_host", "model_select"):
-            self.job_store.mark_setup_completed()
-            self.settings_page.api_key_panel.refresh_from_keyring()
+            self.job_store.mark_setup_completed_async()
+            if self.settings_page.api_key_panel.current_state != self.wizard_key_page.current_state:
+                self.settings_page.api_key_panel.refresh_from_keyring()
             self._onboarding_mode = False
-            self._rebuild_sidebar()
+            will_change = self.stack.currentWidget() is not widget
+            self._rebuild_sidebar(sync_highlight=not will_change)
         if target_id == "wizard_host" and not self._wizard_env_probed:
             self._wizard_env_probed = True
             self.wizard_env_page.run_probe_async()
@@ -534,8 +537,9 @@ class MainWindow(QMainWindow):
             self.settings_page.env_panel.set_cache_dir(path_str)
 
     def _finish_onboarding(self) -> None:
-        self.job_store.mark_setup_completed()
-        self.settings_page.api_key_panel.refresh_from_keyring()
+        self.job_store.mark_setup_completed_async()
+        if self.settings_page.api_key_panel.current_state != self.wizard_key_page.current_state:
+            self.settings_page.api_key_panel.refresh_from_keyring()
         # Keep First-Install sidebar with checkmarks while on Select Model (matches mockup);
         # moving past Select Model transitions immediately to Regular Launch sidebar (1..8 Settings).
         self._navigate("model_select")
@@ -1098,7 +1102,7 @@ class MainWindow(QMainWindow):
                 export_dir=str(export_dir),
             )
             self._current_job = rec
-            self.job_store.save_job(rec)
+            self.job_store.save_job_async(rec)
             self.run_page.reset_for_job(
                 job_id,
                 has_pre_exam=(self._pre_exam is not None),
@@ -1135,7 +1139,7 @@ class MainWindow(QMainWindow):
             export_dir=str(export_dir),
         )
         self._current_job = rec
-        self.job_store.save_job(rec)
+        self.job_store.save_job_async(rec)
 
         self.run_page.reset_for_job(
             job_id,
@@ -1389,7 +1393,7 @@ class MainWindow(QMainWindow):
         self._ensure_worker_running(source_dir, export_dir)
         rec.status = "RUNNING"
         self._current_job = rec
-        self.job_store.save_job(rec)
+        self.job_store.save_job_async(rec)
 
         self.run_page.reset_for_job(
             rec.job_id,
@@ -1443,12 +1447,13 @@ class MainWindow(QMainWindow):
         if self._current_job is not None:
             self._current_job.status = ev.status
             self._current_job.sealed_artifacts = [dict(a) for a in ev.sealed_artifacts]
-            self.job_store.save_job(self._current_job)
+            self.job_store.save_job_async(self._current_job)
             pre_exam_id = self._current_job.pre_exam_id
             if self._pre_exam is None and pre_exam_id:
                 self._pre_exam = self.job_store.load_exam(pre_exam_id)
         self.run_page.on_job_finished(ev, has_pre_exam=(self._pre_exam is not None))
-        self.statistics_page.refresh_history()
+        if self.stack.currentWidget() is self.statistics_page:
+            self.statistics_page.refresh_history()
 
     def _on_take_exam_again(self, art: dict) -> None:
         if self._pre_exam is None:
@@ -1502,9 +1507,10 @@ class MainWindow(QMainWindow):
         tail = " | ".join(self._worker_stderr_tail[-3:])
         if was_running_job and self._current_job is not None:
             self._current_job.status = "FAILED"
-            self.job_store.save_job(self._current_job)
+            self.job_store.save_job_async(self._current_job)
             self.run_page.on_worker_crashed(exit_code, stderr_tail=tail)
-            self.statistics_page.refresh_history()
+            if self.stack.currentWidget() is self.statistics_page:
+                self.statistics_page.refresh_history()
         self.status_left.setText(
             f"QuantLab v{self._current_version} · Worker exited (code {exit_code})"
         )
@@ -1522,7 +1528,7 @@ class MainWindow(QMainWindow):
         self._active_exam_running = False
         set_windows_sleep_inhibited(False)
         card = self.job_store.exam_from_dict(ev.report_card)
-        self.job_store.save_exam(card)
+        self.job_store.save_exam_async(card)
 
         if isinstance(card.target, SourceExamTarget) or self._pending_exam_kind == "pre":
             self._pre_exam = card
@@ -1543,7 +1549,7 @@ class MainWindow(QMainWindow):
 
         cmp_view = build_exam_comparison(pre_card, card, source_bytes=src_bytes)
         if self._current_job is not None:
-            self.job_store.save_comparison(self._current_job.job_id, cmp_view)
+            self.job_store.save_comparison_async(self._current_job.job_id, cmp_view)
         self.comparison_view.set_comparison_view(cmp_view)
         self.stack.setCurrentWidget(self.comparison_view)
 
@@ -1567,4 +1573,5 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # type: ignore[override]
         set_windows_sleep_inhibited(False)
         self.launcher.shutdown(timeout_s=3.0)
+        self.job_store.flush(timeout_s=2.0)
         super().closeEvent(event)

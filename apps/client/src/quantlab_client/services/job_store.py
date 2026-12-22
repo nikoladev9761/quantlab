@@ -5,7 +5,10 @@ from __future__ import annotations
 import errno
 import json
 import os
+import queue
+import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -123,19 +126,63 @@ class JobStore:
         self.jobs_dir = self.store_dir / "jobs"
         self.comparisons_dir = self.store_dir / "comparisons"
         self.state_path = self.store_dir / "client_state.json"
+        self._cache_lock = threading.Lock()
+        self._setup_completed_cache: bool | None = None
+        self._jobs_cache: dict[str, StoredJobRecord] = {}
+        self._exams_cache: dict[str, ExamReportCard] = {}
+        self._write_queue: queue.Queue[Callable[[], None]] = queue.Queue()
+        self._writer_thread: threading.Thread | None = None
+
+    def _ensure_writer_started(self) -> None:
+        with self._cache_lock:
+            if self._writer_thread is not None and self._writer_thread.is_alive():
+                return
+
+            def _drain() -> None:
+                while True:
+                    task = self._write_queue.get()
+                    try:
+                        task()
+                    except OSError:
+                        pass
+                    finally:
+                        self._write_queue.task_done()
+
+            t = threading.Thread(target=_drain, daemon=True, name="ql-jobstore-writer")
+            t.start()
+            self._writer_thread = t
+
+    def _enqueue_write(self, fn: Callable[[], None]) -> None:
+        self._ensure_writer_started()
+        self._write_queue.put(fn)
+
+    def flush(self, *, timeout_s: float = 5.0) -> bool:
+        """Wait until all queued async disk writes have been atomically persisted."""
+        with self._cache_lock:
+            has_writer = self._writer_thread is not None
+        if not has_writer:
+            return True
+        done = threading.Event()
+        self._write_queue.put(done.set)
+        return done.wait(timeout=max(0.05, float(timeout_s)))
 
     def is_setup_completed(self) -> bool:
         """Return True iff first-install onboarding has already been completed."""
+        with self._cache_lock:
+            if self._setup_completed_cache is not None:
+                return self._setup_completed_cache
         if not self.state_path.is_file():
             return False
         try:
             raw = json.loads(self.state_path.read_text(encoding="utf-8"))
-            return bool(raw.get("setup_completed", False))
+            val = bool(raw.get("setup_completed", False))
+            with self._cache_lock:
+                self._setup_completed_cache = val
+            return val
         except (OSError, ValueError, TypeError):
             return False
 
-    def mark_setup_completed(self) -> Path:
-        """Persist completion of first-install onboarding so subsequent launches use regular mode."""
+    def _write_setup_completed(self) -> Path:
         existing: dict[str, Any] = {}
         if self.state_path.is_file():
             try:
@@ -149,12 +196,40 @@ class JobStore:
         _atomic_write_json(self.state_path, existing)
         return self.state_path
 
+    def mark_setup_completed(self) -> Path:
+        """Persist completion of first-install onboarding so subsequent launches use regular mode."""
+        with self._cache_lock:
+            self._setup_completed_cache = True
+        return self._write_setup_completed()
+
+    def mark_setup_completed_async(self) -> Path:
+        """Non-blocking variant for Qt GUI slots: updates cache immediately and fsyncs off-thread."""
+        with self._cache_lock:
+            self._setup_completed_cache = True
+        self._enqueue_write(self._write_setup_completed)
+        return self.state_path
+
     def save_exam(self, card: ExamReportCard) -> Path:
+        with self._cache_lock:
+            self._exams_cache[card.exam_id] = card
         path = self.exams_dir / f"{card.exam_id}.json"
         _atomic_write_json(path, asdict(card))
         return path
 
+    def save_exam_async(self, card: ExamReportCard) -> Path:
+        """Non-blocking variant for Qt GUI slots: updates cache immediately and fsyncs off-thread."""
+        with self._cache_lock:
+            self._exams_cache[card.exam_id] = card
+        path = self.exams_dir / f"{card.exam_id}.json"
+        payload = asdict(card)
+        self._enqueue_write(lambda: _atomic_write_json(path, payload))
+        return path
+
     def load_exam(self, exam_id: str) -> ExamReportCard | None:
+        with self._cache_lock:
+            cached = self._exams_cache.get(exam_id)
+        if cached is not None:
+            return cached
         path = self.exams_dir / f"{exam_id}.json"
         if not path.is_file():
             return None
@@ -165,13 +240,46 @@ class JobStore:
     def exam_from_dict(raw: dict[str, Any]) -> ExamReportCard:
         return _exam_card_from_dict(raw)
 
+    @staticmethod
+    def _clone_job(rec: StoredJobRecord) -> StoredJobRecord:
+        return StoredJobRecord(
+            job_id=rec.job_id,
+            model_source=rec.model_source,
+            model_fingerprint=rec.model_fingerprint,
+            source_bytes=rec.source_bytes,
+            codecs=list(rec.codecs),
+            suite=rec.suite,
+            pre_exam_id=rec.pre_exam_id,
+            status=rec.status,
+            export_dir=rec.export_dir,
+            sealed_artifacts=[dict(a) for a in rec.sealed_artifacts],
+            updated_at_s=rec.updated_at_s,
+        )
+
     def save_job(self, rec: StoredJobRecord) -> Path:
         rec.updated_at_s = time.time()
+        with self._cache_lock:
+            self._jobs_cache[rec.job_id] = self._clone_job(rec)
         path = self.jobs_dir / f"{rec.job_id}.json"
         _atomic_write_json(path, asdict(rec))
         return path
 
+    def save_job_async(self, rec: StoredJobRecord) -> Path:
+        """Non-blocking variant for Qt GUI slots: updates cache immediately and fsyncs off-thread."""
+        rec.updated_at_s = time.time()
+        snapshot = self._clone_job(rec)
+        with self._cache_lock:
+            self._jobs_cache[rec.job_id] = snapshot
+        path = self.jobs_dir / f"{rec.job_id}.json"
+        payload = asdict(snapshot)
+        self._enqueue_write(lambda: _atomic_write_json(path, payload))
+        return path
+
     def load_job(self, job_id: str) -> StoredJobRecord | None:
+        with self._cache_lock:
+            cached = self._jobs_cache.get(job_id)
+        if cached is not None:
+            return self._clone_job(cached)
         path = self.jobs_dir / f"{job_id}.json"
         if not path.is_file():
             return None
@@ -191,13 +299,32 @@ class JobStore:
         )
 
     def list_jobs(self) -> list[StoredJobRecord]:
-        if not self.jobs_dir.exists():
-            return []
-        records: list[StoredJobRecord] = []
-        for fp in sorted(self.jobs_dir.glob("*.json")):
-            loaded = self.load_job(fp.stem)
-            if loaded is not None:
-                records.append(loaded)
+        by_id: dict[str, StoredJobRecord] = {}
+        if self.jobs_dir.exists():
+            for fp in sorted(self.jobs_dir.glob("*.json")):
+                path = fp
+                try:
+                    raw = json.loads(path.read_text(encoding="utf-8"))
+                    rec = StoredJobRecord(
+                        job_id=str(raw["job_id"]),
+                        model_source=str(raw["model_source"]),
+                        model_fingerprint=str(raw.get("model_fingerprint", "")),
+                        source_bytes=int(raw.get("source_bytes", 0)),
+                        codecs=list(raw.get("codecs", ())),
+                        suite=str(raw.get("suite", "core-v2")),
+                        pre_exam_id=raw.get("pre_exam_id"),
+                        status=str(raw.get("status", "PENDING")),
+                        export_dir=str(raw.get("export_dir", "")),
+                        sealed_artifacts=list(raw.get("sealed_artifacts", ())),
+                        updated_at_s=float(raw.get("updated_at_s", 0.0)),
+                    )
+                    by_id[rec.job_id] = rec
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+        with self._cache_lock:
+            for jid, cached in self._jobs_cache.items():
+                by_id[jid] = self._clone_job(cached)
+        records = list(by_id.values())
         records.sort(key=lambda r: r.updated_at_s, reverse=True)
         return records
 
@@ -205,4 +332,11 @@ class JobStore:
         """Persist comparison snapshot separately without ever touching sealed report.json."""
         path = self.comparisons_dir / f"{job_id}.json"
         _atomic_write_json(path, asdict(view))
+        return path
+
+    def save_comparison_async(self, job_id: str, view: ExamComparisonView) -> Path:
+        """Non-blocking variant for Qt GUI slots: fsyncs comparison snapshot off-thread."""
+        path = self.comparisons_dir / f"{job_id}.json"
+        payload = asdict(view)
+        self._enqueue_write(lambda: _atomic_write_json(path, payload))
         return path

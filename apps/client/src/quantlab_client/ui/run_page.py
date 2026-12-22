@@ -76,13 +76,24 @@ class _TrackCard(Card):
         )
         self.body_layout.addWidget(self.kv)
 
+    def reset(self) -> None:
+        self.set_border_tone("")
+        set_badge(self.status_badge, "QUEUED", "muted")
+        self.variant_lbl.setText("Waiting for schedule")
+        self.progress.setValue(0)
+        self.progress.setVisible(False)
+        self.kv.set_value("Status", "Waiting for GPU", tone="")
+        self.kv.set_value("Exp. Quality", "—", tone="")
+        self.kv.set_value("Exported", "—", tone="")
+
     def set_running(self, stage_id: str, pct: int = 0) -> None:
         self.set_border_tone("blue")
         set_badge(self.status_badge, f"RUNNING ({pct}%)", "blue")
         self.progress.setVisible(True)
         self.progress.setValue(max(0, min(100, pct)))
-        self.progress.setProperty("tone", "blue")
-        repolish(self.progress)
+        if self.progress.property("tone") != "blue":
+            self.progress.setProperty("tone", "blue")
+            repolish(self.progress)
         self.kv.set_value("Status", stage_id)
 
     def set_candidate_result(self, ev: CandidateResultEvent) -> None:
@@ -258,6 +269,11 @@ class RunPage(QWidget):
         return c, v
 
     def _rebuild_track_cards(self, codecs: Sequence[str]) -> None:
+        norm = [cid.lower() for cid in (codecs or ("fp8", "gguf", "awq"))]
+        if list(self._track_cards.keys()) == norm:
+            for tc in self._track_cards.values():
+                tc.reset()
+            return
         self._track_cards.clear()
         while self.tracks_row.count():
             item = self.tracks_row.takeAt(0)
@@ -266,9 +282,9 @@ class RunPage(QWidget):
                 w.hide()
                 w.setParent(None)
                 w.deleteLater()
-        for idx, cid in enumerate(codecs or ("fp8", "gguf", "awq"), start=1):
+        for idx, cid in enumerate(norm, start=1):
             tc = _TrackCard(idx, cid)
-            self._track_cards[cid.lower()] = tc
+            self._track_cards[cid] = tc
             self.tracks_row.addWidget(tc, 1)
 
     def reset_for_job(

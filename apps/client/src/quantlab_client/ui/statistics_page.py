@@ -51,16 +51,20 @@ class _QuotaCard(Card):
         self.body_layout.addWidget(self.note_l)
 
     def set_data(self, value_text: str, pct: int | None, note: str) -> None:
-        self.value_l.setText(value_text)
+        if self.value_l.text() != value_text:
+            self.value_l.setText(value_text)
         if pct is None:
             self.bar.setVisible(False)
-            self.value_l.setProperty("tone", "dim")
+            new_tone = "dim"
         else:
             self.bar.setVisible(True)
             self.bar.setValue(max(0, min(100, pct)))
-            self.value_l.setProperty("tone", "")
-        repolish(self.value_l)
-        self.note_l.setText(note)
+            new_tone = ""
+        if self.value_l.property("tone") != new_tone:
+            self.value_l.setProperty("tone", new_tone)
+            repolish(self.value_l)
+        if self.note_l.text() != note:
+            self.note_l.setText(note)
 
 
 class StatisticsPage(QWidget):

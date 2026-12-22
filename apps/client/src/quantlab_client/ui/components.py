@@ -181,18 +181,23 @@ class Banner(QFrame):
         tone: str = "blue",
         badge_text: str = "",
     ) -> None:
-        self.setProperty("tone", tone)
-        self.title_lbl.setText(title)
-        self.desc_lbl.setText(description)
+        tone_changed = self.property("tone") != tone
+        if tone_changed:
+            self.setProperty("tone", tone)
+        if self.title_lbl.text() != title:
+            self.title_lbl.setText(title)
+        if self.desc_lbl.text() != description:
+            self.desc_lbl.setText(description)
         self.desc_lbl.setVisible(bool(description))
         if badge_text:
             set_badge(self.badge_lbl, badge_text, tone)
             self.badge_lbl.setVisible(True)
         else:
             self.badge_lbl.setVisible(False)
-        repolish(self)
-        repolish(self.title_lbl)
-        repolish(self.desc_lbl)
+        if tone_changed:
+            repolish(self)
+            repolish(self.title_lbl)
+            repolish(self.desc_lbl)
 
 
 class Card(QFrame):
@@ -234,8 +239,9 @@ class Card(QFrame):
             self.body_layout.addLayout(self.header_row)
 
     def set_border_tone(self, tone: str) -> None:
-        self.setProperty("borderTone", tone)
-        repolish(self)
+        if self.property("borderTone") != tone:
+            self.setProperty("borderTone", tone)
+            repolish(self)
 
 
 class KVList(QWidget):
@@ -289,9 +295,11 @@ class KVList(QWidget):
     def set_value(self, key: str, value: str, *, tone: str = "") -> None:
         lbl = self._value_labels.get(key)
         if lbl is not None:
-            lbl.setText(value)
-            lbl.setProperty("tone", tone)
-            repolish(lbl)
+            if lbl.text() != value:
+                lbl.setText(value)
+            if lbl.property("tone") != tone:
+                lbl.setProperty("tone", tone)
+                repolish(lbl)
 
 
 class MetricBar(QWidget):
@@ -330,10 +338,12 @@ class MetricBar(QWidget):
         col.addWidget(self.bar)
 
     def set_metric(self, value_text: str, pct: int, *, tone: str = "accent") -> None:
-        self.val_lbl.setText(value_text)
+        if self.val_lbl.text() != value_text:
+            self.val_lbl.setText(value_text)
         self.bar.setValue(max(0, min(100, pct)))
-        self.bar.setProperty("tone", tone)
-        repolish(self.bar)
+        if self.bar.property("tone") != tone:
+            self.bar.setProperty("tone", tone)
+            repolish(self.bar)
 
 
 class SettingTile(QFrame):
@@ -363,9 +373,11 @@ class SettingTile(QFrame):
         col.addWidget(self.val_lbl)
 
     def set_value(self, value: str, *, tone: str = "") -> None:
-        self.val_lbl.setText(value)
-        self.val_lbl.setProperty("tone", tone)
-        repolish(self.val_lbl)
+        if self.val_lbl.text() != value:
+            self.val_lbl.setText(value)
+        if self.val_lbl.property("tone") != tone:
+            self.val_lbl.setProperty("tone", tone)
+            repolish(self.val_lbl)
 
 
 class ScreenActions(QFrame):
@@ -434,8 +446,10 @@ class SelectableTopicCard(QFrame):
         self._sync_selected()
 
     def _sync_selected(self) -> None:
-        self.setProperty("selected", "true" if self.checkbox.isChecked() else "false")
-        repolish(self)
+        sel = "true" if self.checkbox.isChecked() else "false"
+        if self.property("selected") != sel:
+            self.setProperty("selected", sel)
+            repolish(self)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -482,8 +496,10 @@ class SelectableRadioCard(QFrame):
         self._sync_selected()
 
     def _sync_selected(self) -> None:
-        self.setProperty("selected", "true" if self.radio.isChecked() else "false")
-        repolish(self)
+        sel = "true" if self.radio.isChecked() else "false"
+        if self.property("selected") != sel:
+            self.setProperty("selected", sel)
+            repolish(self)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -525,14 +541,25 @@ class NavStepItem(QFrame):
         row.addWidget(self.text_lbl, 1)
 
     def set_state(self, *, active: bool = False, done: bool = False) -> None:
-        self.setProperty("active", "true" if active else "false")
-        self.num_lbl.setProperty("active", "true" if active else "false")
-        self.num_lbl.setProperty("done", "true" if (done and not active) else "false")
-        self.num_lbl.setText("✓" if (done and not active) else str(self._number))
-        self.text_lbl.setProperty("active", "true" if active else "false")
-        repolish(self)
-        repolish(self.num_lbl)
-        repolish(self.text_lbl)
+        active_val = "true" if active else "false"
+        done_val = "true" if (done and not active) else "false"
+        num_txt = "✓" if (done and not active) else str(self._number)
+        if self.num_lbl.text() != num_txt:
+            self.num_lbl.setText(num_txt)
+        if self.property("active") != active_val:
+            self.setProperty("active", active_val)
+            repolish(self)
+        num_changed = (
+            self.num_lbl.property("active") != active_val
+            or self.num_lbl.property("done") != done_val
+        )
+        if num_changed:
+            self.num_lbl.setProperty("active", active_val)
+            self.num_lbl.setProperty("done", done_val)
+            repolish(self.num_lbl)
+        if self.text_lbl.property("active") != active_val:
+            self.text_lbl.setProperty("active", active_val)
+            repolish(self.text_lbl)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
