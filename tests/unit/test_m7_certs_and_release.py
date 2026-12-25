@@ -388,6 +388,8 @@ def test_installers_lgpl_onedir_bundle_and_no_github_pat(tmp_path: Path) -> None
         "license_pubkey_hex": Ed25519PrivateKey.generate().public_key().public_bytes_raw().hex(),
         "report_attestation_pubkey_hex": Ed25519PrivateKey.generate().public_key().public_bytes_raw().hex(),
         "release_signing_pubkey_hex": priv.public_key().public_bytes_raw().hex(),
+        "worker_image": "ghcr.io/example/quantlab-worker@sha256:" + "ab" * 32,
+        "gpucheck_image": "ghcr.io/example/quantlab-gpucheck@sha256:" + "cd" * 32,
     }
     good_pub_path.write_text(json.dumps(good_pubs), encoding="utf-8")
     out_stamped = mod.build_release_bundle(
@@ -407,6 +409,21 @@ def test_installers_lgpl_onedir_bundle_and_no_github_pat(tmp_path: Path) -> None
     )
     assert stamped_cfg["configured"] is True
     assert stamped_cfg["release_signing_pubkey_hex"] == good_pubs["release_signing_pubkey_hex"]
+    assert stamped_cfg["worker_image"] == good_pubs["worker_image"]
+    assert stamped_cfg["gpucheck_image"] == good_pubs["gpucheck_image"]
+
+    # Verify --self-test parser handles pretty-printed multi-line JSON, --self-test-out file
+    # (critical on Windows console=False where stdout is empty), and noisy stdout prefixes.
+    pretty_json = json.dumps({"ok": True, "frozen": True, "window_title": "QuantLab"}, indent=2) + "\n"
+    st_file = tmp_path / "selftest_out.json"
+    st_file.write_text(pretty_json, encoding="utf-8")
+    assert mod._parse_self_test_payload(st_file, stdout="", stderr="")["frozen"] is True
+    missing_file = tmp_path / "missing_selftest.json"
+    assert mod._parse_self_test_payload(missing_file, stdout=pretty_json, stderr="")["ok"] is True
+    noisy_stdout = "qt.qpa.plugin: offscreen init\n" + pretty_json
+    assert mod._parse_self_test_payload(missing_file, stdout=noisy_stdout, stderr="")["ok"] is True
+    with pytest.raises(RuntimeError, match="did not produce valid JSON"):
+        mod._parse_self_test_payload(missing_file, stdout="", stderr="boom")
 
     # Unconfigured client fails closed when verifying release manifest without explicit pubkey_hex
     from quantlab_client.services.update_client import ReleaseManifest, verify_release_manifest

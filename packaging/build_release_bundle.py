@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -99,7 +100,55 @@ def validate_pubkeys_config(pubkeys_json: Path) -> dict[str, Any]:
     worker_img = str(raw.get("worker_image", "")).strip()
     if worker_img:
         out["worker_image"] = worker_img
+    gpucheck_img = str(raw.get("gpucheck_image", "")).strip()
+    if gpucheck_img:
+        out["gpucheck_image"] = gpucheck_img
     return out
+
+
+def _parse_self_test_payload(
+    out_file: Path,
+    stdout: str,
+    stderr: str,
+) -> dict[str, Any]:
+    """Parse JSON written by ``quantlab-client --self-test --self-test-out``."""
+    if out_file.is_file():
+        raw_file = out_file.read_text(encoding="utf-8").strip()
+        if raw_file:
+            parsed = json.loads(raw_file)
+            if isinstance(parsed, dict):
+                return parsed
+            raise RuntimeError(f"Frozen binary --self-test output was not a JSON object: {parsed!r}")
+
+    text = stdout.strip()
+    if text:
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            decoder = json.JSONDecoder()
+            idx = 0
+            last_obj: dict[str, Any] | None = None
+            while idx < len(text):
+                brace = text.find("{", idx)
+                if brace < 0:
+                    break
+                try:
+                    candidate, end = decoder.raw_decode(text, brace)
+                except json.JSONDecodeError:
+                    idx = brace + 1
+                    continue
+                if isinstance(candidate, dict):
+                    last_obj = candidate
+                idx = end
+            if last_obj is not None:
+                return last_obj
+
+    raise RuntimeError(
+        "Frozen binary --self-test did not produce valid JSON output. "
+        f"stdout={stdout!r} stderr={stderr!r}"
+    )
 
 
 def _detect_lgpl_component_metadata() -> dict[str, Any]:
@@ -223,15 +272,17 @@ def build_release_bundle(
         if run_self_test and exe_file.is_file():
             st_env = dict(os.environ)
             st_env.setdefault("QT_QPA_PLATFORM", "offscreen")
-            st_proc = subprocess.run(
-                [str(exe_file), "--self-test"],
-                capture_output=True,
-                text=True,
-                env=st_env,
-                timeout=60.0,
-                check=True,
-            )
-            st_payload = json.loads(st_proc.stdout.strip().splitlines()[-1])
+            with tempfile.TemporaryDirectory(prefix="quantlab-selftest-") as st_tmp:
+                st_out = Path(st_tmp) / "self_test.json"
+                st_proc = subprocess.run(
+                    [str(exe_file), "--self-test", "--self-test-out", str(st_out)],
+                    capture_output=True,
+                    text=True,
+                    env=st_env,
+                    timeout=60.0,
+                    check=True,
+                )
+                st_payload = _parse_self_test_payload(st_out, st_proc.stdout, st_proc.stderr)
             if not (st_payload.get("ok") is True and st_payload.get("frozen") is True):
                 raise RuntimeError(f"Frozen binary --self-test failed: {st_payload}")
         if eff_sign and exe_file.is_file():
