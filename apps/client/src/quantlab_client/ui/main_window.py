@@ -47,7 +47,11 @@ from quantlab_core.protocol import (
     StageProgressEvent,
     StartJobRequest,
 )
-from quantlab_core.requirements import GeometryProbeResult, VerdictPlanner
+from quantlab_core.requirements import (
+    GeometryProbeResult,
+    VerdictPlanner,
+    compute_host_reserve_bytes,
+)
 
 from quantlab_client.services.docker_env import (
     build_docker_serve_cmd,
@@ -127,6 +131,8 @@ class MainWindow(QMainWindow):
     _cloud_job_finished = Signal(object)  # JobFinishedEvent
     _cloud_exam_finished = Signal(object)  # ExamFinishedEvent
     _cloud_error = Signal(object)  # ErrorEvent
+    _cloud_job_id_assigned = Signal(str)  # cloud_job_id
+    _cloud_exam_ended = Signal()
 
     def __init__(
         self,
@@ -178,6 +184,7 @@ class MainWindow(QMainWindow):
         self._active_exam_running = False
         self._live_probe_running = False
         self._active_cloud_job_id: str | None = None
+        self._cloud_state_lock = threading.Lock()
         self._cloud_cancel_event = threading.Event()
         self._last_cloud_upload_id: str | None = None
         self._last_cloud_upload_dir: str | None = None
@@ -508,6 +515,8 @@ class MainWindow(QMainWindow):
         self._cloud_job_finished.connect(self._on_job_finished)
         self._cloud_exam_finished.connect(self._on_exam_finished)
         self._cloud_error.connect(self._on_worker_error)
+        self._cloud_job_id_assigned.connect(self._on_cloud_job_id_assigned)
+        self._cloud_exam_ended.connect(self._on_cloud_exam_ended)
 
         # WorkerLauncher signals
         self.launcher.hello_ack_received.connect(self._on_hello_ack)
@@ -639,6 +648,13 @@ class MainWindow(QMainWindow):
     def _on_cloud_quotas_loaded(self, quotas: object, usage: object) -> None:
         if isinstance(quotas, dict):
             self.statistics_page.set_quotas(quotas, usage if isinstance(usage, dict) else {})
+
+    def _on_cloud_job_id_assigned(self, cloud_job_id: str) -> None:
+        if self._current_job is not None and cloud_job_id:
+            self._current_job.job_id = cloud_job_id
+
+    def _on_cloud_exam_ended(self) -> None:
+        self._active_exam_running = False
 
     def _trigger_update_check(self, *, open_dialog: bool) -> None:
         if self._checking_updates:
@@ -874,11 +890,18 @@ class MainWindow(QMainWindow):
             # F-07: Restart Docker worker cleanly whenever /source or /export bind mount path changed
             self.launcher.shutdown(timeout_s=5.0)
         self._worker_stderr_tail.clear()
-        ram_limit = (
-            self._active_outcome.host_report.recommended_wsl_memory_bytes
-            if self._active_outcome is not None
-            else 24 * 1024**3
-        )
+        if self._active_outcome is not None:
+            hr = self._active_outcome.host_report
+            hw = hr.hardware
+            reserve = compute_host_reserve_bytes(hw.ram_total_bytes, is_wsl2=hw.is_wsl2)
+            safe_limit = max(min(hw.ram_total_bytes, 4 * 1024**3), hw.ram_total_bytes - reserve)
+            ram_limit = (
+                min(hr.recommended_wsl_memory_bytes, safe_limit)
+                if hr.recommended_wsl_memory_bytes > 0
+                else safe_limit
+            )
+        else:
+            ram_limit = 24 * 1024**3
         if self._cmd_builder is not None:
             cmd = self._cmd_builder(source_dir or export_dir, export_dir, ram_limit)
         else:
@@ -1003,15 +1026,19 @@ class MainWindow(QMainWindow):
                 upload_id: str | None = None
                 if target_dict.get("kind") == "source" and not hf_repo and source_dir is not None:
                     src_key = str(source_dir.resolve())
-                    if self._last_cloud_upload_dir == src_key and self._last_cloud_upload_id:
-                        upload_id = self._last_cloud_upload_id
+                    with self._cloud_state_lock:
+                        cached_dir = self._last_cloud_upload_dir
+                        cached_id = self._last_cloud_upload_id
+                    if cached_dir == src_key and cached_id:
+                        upload_id = cached_id
                     else:
                         upload_id = client.upload_model_dir(
                             source_dir,
                             idempotency_key=f"upl-exam-{req_id}",
                         )
-                        self._last_cloud_upload_dir = src_key
-                        self._last_cloud_upload_id = upload_id
+                        with self._cloud_state_lock:
+                            self._last_cloud_upload_dir = src_key
+                            self._last_cloud_upload_id = upload_id
 
                 submitted = client.submit_exam_job(
                     exam_target=target_dict,
@@ -1021,7 +1048,8 @@ class MainWindow(QMainWindow):
                     source_upload_id=upload_id,
                 )
                 cloud_job_id = str(submitted["job_id"])
-                self._active_cloud_job_id = cloud_job_id
+                with self._cloud_state_lock:
+                    self._active_cloud_job_id = cloud_job_id
 
                 terminal_states = {
                     "EXAM_COMPLETE",
@@ -1050,14 +1078,15 @@ class MainWindow(QMainWindow):
                                 )
                             )
                         return
-                    time.sleep(self._cloud_poll_interval_s)
+                    self._cloud_cancel_event.wait(self._cloud_poll_interval_s)
             except Exception as exc:  # noqa: BLE001 - surface cloud exam failures cleanly in UI
                 self._cloud_error.emit(
                     ErrorEvent(code="CLOUD_EXAM_ERROR", message=f"Cloud exam error: {exc}")
                 )
             finally:
-                self._active_cloud_job_id = None
-                self._active_exam_running = False
+                with self._cloud_state_lock:
+                    self._active_cloud_job_id = None
+                self._cloud_exam_ended.emit()
                 self._trigger_cloud_quota_refresh()
 
         threading.Thread(target=_bg, daemon=True, name="ql-cloud-exam").start()
@@ -1181,15 +1210,20 @@ class MainWindow(QMainWindow):
         threshold_avg: float,
         param_count: int,
     ) -> None:
+        rec_snapshot = JobStore._clone_job(local_rec)
+
         def _bg() -> None:
             t0 = time.monotonic()
-            cloud_job_id = local_rec.job_id
+            cloud_job_id = rec_snapshot.job_id
             try:
                 upload_id: str | None = None
                 if not hf_repo and source_dir is not None:
                     src_key = str(source_dir.resolve())
-                    if self._last_cloud_upload_dir == src_key and self._last_cloud_upload_id:
-                        upload_id = self._last_cloud_upload_id
+                    with self._cloud_state_lock:
+                        cached_dir = self._last_cloud_upload_dir
+                        cached_id = self._last_cloud_upload_id
+                    if cached_dir == src_key and cached_id:
+                        upload_id = cached_id
                     else:
                         self._cloud_stage_progress.emit(
                             StageProgressEvent(
@@ -1215,17 +1249,18 @@ class MainWindow(QMainWindow):
 
                         upload_id = client.upload_model_dir(
                             source_dir,
-                            idempotency_key=f"upl-{local_rec.job_id}",
+                            idempotency_key=f"upl-{rec_snapshot.job_id}",
                             progress_cb=_upl_cb,
                         )
-                        self._last_cloud_upload_dir = src_key
-                        self._last_cloud_upload_id = upload_id
+                        with self._cloud_state_lock:
+                            self._last_cloud_upload_dir = src_key
+                            self._last_cloud_upload_id = upload_id
 
                 payload: dict[str, object] = {
                     "job_kind": "optimize",
                     "formats": list(codecs),
                     "min_bits_per_weight": 4.0,
-                    "pre_exam_id": local_rec.pre_exam_id,
+                    "pre_exam_id": rec_snapshot.pre_exam_id,
                     "gate_policy": {
                         "threshold_avg": threshold_avg,
                         "floor_task": 0.90,
@@ -1239,11 +1274,13 @@ class MainWindow(QMainWindow):
                 elif upload_id:
                     payload["source_upload_id"] = upload_id
 
-                submitted = client.submit_job(payload, idempotency_key=f"opt-{local_rec.job_id}")
+                submitted = client.submit_job(payload, idempotency_key=f"opt-{rec_snapshot.job_id}")
                 cloud_job_id = str(submitted["job_id"])
-                self._active_cloud_job_id = cloud_job_id
-                local_rec.job_id = cloud_job_id
-                self.job_store.save_job(local_rec)
+                with self._cloud_state_lock:
+                    self._active_cloud_job_id = cloud_job_id
+                rec_snapshot.job_id = cloud_job_id
+                self.job_store.save_job(rec_snapshot)
+                self._cloud_job_id_assigned.emit(cloud_job_id)
 
                 self._cloud_stage_progress.emit(
                     StageProgressEvent(
@@ -1280,7 +1317,7 @@ class MainWindow(QMainWindow):
                             message=f"Cloud Batch job {cloud_job_id}: {status}…",
                         )
                     )
-                    time.sleep(self._cloud_poll_interval_s)
+                    self._cloud_cancel_event.wait(self._cloud_poll_interval_s)
 
                 if self._cloud_cancel_event.is_set():
                     with suppress(Exception):
@@ -1367,7 +1404,8 @@ class MainWindow(QMainWindow):
                     )
                 )
             finally:
-                self._active_cloud_job_id = None
+                with self._cloud_state_lock:
+                    self._active_cloud_job_id = None
                 self._trigger_cloud_quota_refresh()
 
         threading.Thread(target=_bg, daemon=True, name="ql-cloud-opt").start()
@@ -1427,11 +1465,12 @@ class MainWindow(QMainWindow):
             dlg = CancelConfirmDialog(self)
             if dlg.exec() != CancelConfirmDialog.DialogCode.Accepted:
                 return
-        if self._active_cloud_job_id is not None:
+        with self._cloud_state_lock:
+            cid = self._active_cloud_job_id
+        if cid is not None:
             self._cloud_cancel_event.set()
             client = self._get_server_client()
             if client is not None:
-                cid = self._active_cloud_job_id
                 threading.Thread(
                     target=lambda: client.cancel_job(cid),
                     daemon=True,

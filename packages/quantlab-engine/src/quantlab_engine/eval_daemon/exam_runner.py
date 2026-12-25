@@ -85,7 +85,7 @@ class ExamRunner:
         codec: QuantCodec | None = None,
         dev_limit: int = 50,
     ) -> ExamReportCard:
-        numerics_key = compute_numerics_key(self.daemon.hardware)
+        numerics_key = self.daemon.hardware.numerics_key or compute_numerics_key(self.daemon.hardware)
         req_tasks = required_tasks_for_topics(spec.selected_topics)
         cache_keys: dict[str, str] = {}
         by_task: dict[str, list[ExamItemRecord]] = {}
@@ -151,6 +151,11 @@ class ExamRunner:
         else:
             # SourceExamTarget: check whole-task BaselineCache (only for Full Baseline Mode!)
             missing_tasks: list[str] = []
+            cached_whole_mmlu = (
+                self.baseline_cache.get(topo.behavior_fingerprint, numerics_key, "mmlu")
+                if is_full
+                else None
+            )
             for t in req_tasks:
                 cached = (
                     self.baseline_cache.get(topo.behavior_fingerprint, numerics_key, t)
@@ -170,6 +175,24 @@ class ExamRunner:
                         for it in cached
                     ]
                     cache_keys[t] = f"hit:{t}"
+                elif is_full and t.startswith("mmlu_") and cached_whole_mmlu:
+                    sub_items = [
+                        ExamItemRecord(
+                            task_id=t,
+                            doc_id=it.doc_id,
+                            prompt_sha256_64=it.prompt_sha256_64,
+                            correct=it.correct,
+                            chance=it.chance,
+                            stratum=it.stratum,
+                        )
+                        for it in cached_whole_mmlu
+                        if it.stratum in (t, t[len("mmlu_") :])
+                    ]
+                    if sub_items:
+                        by_task[t] = sub_items
+                        cache_keys[t] = f"hit:mmlu#{t}"
+                    else:
+                        missing_tasks.append(t)
                 else:
                     missing_tasks.append(t)
 

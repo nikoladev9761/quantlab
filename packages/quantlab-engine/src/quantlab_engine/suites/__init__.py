@@ -74,11 +74,10 @@ def load_suite(
     tasks = [str(t) for t in parsed.get("tasks", ())]  # type: ignore[union-attr]
     if auto_enables_extended(user_topics) and "gsm8k" not in tasks:
         tasks.append("gsm8k")
-    # Include standalone non-MMLU required tasks for selected user topics (e.g. coding_cs -> mbpp) (F-12)
+    # Include standalone non-MMLU required tasks for selected user topics (e.g. coding_cs -> mbpp, humaneval)
     valid_topics: list[TopicId] = [t for t in user_topics]  # type: ignore[misc]
     for req_t in required_tasks_for_topics(valid_topics):
-        if not req_t.startswith("mmlu_") and req_t not in tasks and req_t != "humaneval":
-            # Prefer running standalone benchmarks explicitly when user selects coding_cs etc.; keep humaneval optional
+        if not req_t.startswith("mmlu_") and req_t not in tasks:
             tasks.append(req_t)
     dev_limit = parsed.get("dev_limit_per_task")
     return SuiteSpec(

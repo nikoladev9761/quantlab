@@ -73,10 +73,13 @@ class StdioJobServer:
 
         self._write_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._runner_lock = threading.Lock()
         self._work_queue: queue.Queue[StartJobRequest | RunExamRequest | None] = queue.Queue()
         self._shutdown = threading.Event()
         self._active_job_id: str | None = None
         self._active_cancel: CancelToken | None = None
+        self._job_cancels: dict[str, CancelToken] = {}
+        self._early_cancels: dict[str, str] = {}
         self._runner: PipelineRunner | None = None
         self._last_host_export_free: int | None = None
         self._last_host_scratch_free: int | None = None
@@ -148,19 +151,23 @@ class StdioJobServer:
             self._proto_out.flush()
 
     def _get_runner(self) -> PipelineRunner:
-        if self._runner is None:
-            self._runner = self._runner_factory()
-        return self._runner
+        with self._runner_lock:
+            if self._runner is None:
+                self._runner = self._runner_factory()
+            return self._runner
 
     def _probe_disk_and_ram(self) -> tuple[int, int, int]:
         exp_path = self.export_root if self.export_root.exists() else Path.cwd()
         scr_path = self.scratch_root if self.scratch_root.exists() else Path.cwd()
         exp_free = int(shutil.disk_usage(exp_path).free)
         scr_free = int(shutil.disk_usage(scr_path).free)
-        if self._last_host_export_free is not None:
-            exp_free = self._last_host_export_free
-        if self._last_host_scratch_free is not None:
-            scr_free = self._last_host_scratch_free
+        with self._state_lock:
+            host_exp = self._last_host_export_free
+            host_scr = self._last_host_scratch_free
+        if host_exp is not None:
+            exp_free = host_exp
+        if host_scr is not None:
+            scr_free = host_scr
         try:
             import psutil
 
@@ -254,18 +261,32 @@ class StdioJobServer:
                             tok.cancel("disk_low")
                 elif isinstance(msg, CancelJobRequest):
                     with self._state_lock:
-                        tok = self._active_cancel if self._active_job_id == msg.job_id else None
+                        tok = self._job_cancels.get(msg.job_id)
+                        if tok is None and self._active_job_id == msg.job_id:
+                            tok = self._active_cancel
+                        if tok is None:
+                            self._early_cancels[msg.job_id] = msg.reason
                     if tok is not None:
                         tok.cancel(msg.reason)
                 elif isinstance(msg, ShutdownRequest):
                     with self._state_lock:
-                        tok = self._active_cancel
-                    if tok is not None:
+                        tokens = list(self._job_cancels.values())
+                        if self._active_cancel is not None and self._active_cancel not in tokens:
+                            tokens.append(self._active_cancel)
+                    for tok in tokens:
                         tok.cancel("shutdown")
                     self._shutdown.set()
                     self._work_queue.put(None)
                     break
-                elif isinstance(msg, (StartJobRequest, RunExamRequest)):
+                elif isinstance(msg, StartJobRequest):
+                    with self._state_lock:
+                        tok = CancelToken()
+                        early_reason = self._early_cancels.pop(msg.job_id, None)
+                        self._job_cancels[msg.job_id] = tok
+                    if early_reason is not None:
+                        tok.cancel(early_reason)
+                    self._work_queue.put(msg)
+                elif isinstance(msg, RunExamRequest):
                     self._work_queue.put(msg)
         finally:
             self._shutdown.set()
@@ -276,8 +297,14 @@ class StdioJobServer:
         runner = self._get_runner()
         if req.extra.get("cloud_brain_api_url") and req.extra.get("cloud_brain_api_key"):
             runner.solver = self._resolve_solver(req.extra)
-        cancel_tok = CancelToken()
         with self._state_lock:
+            cancel_tok = self._job_cancels.get(req.job_id)
+            if cancel_tok is None:
+                cancel_tok = CancelToken()
+                early_reason = self._early_cancels.pop(req.job_id, None)
+                if early_reason is not None:
+                    cancel_tok.cancel(early_reason)
+                self._job_cancels[req.job_id] = cancel_tok
             self._active_job_id = req.job_id
             self._active_cancel = cancel_tok
         try:
@@ -343,6 +370,7 @@ class StdioJobServer:
             with self._state_lock:
                 self._active_job_id = None
                 self._active_cancel = None
+                self._job_cancels.pop(req.job_id, None)
 
     def _handle_run_exam(self, req: RunExamRequest) -> None:
         try:

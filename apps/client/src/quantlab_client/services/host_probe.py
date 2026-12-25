@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import os
-import platform
 import shutil
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -12,6 +12,7 @@ import psutil
 from quantlab_core.ir.topology import HardwareProfile
 from quantlab_core.requirements import (
     compute_effective_host_ram_bytes,
+    compute_host_reserve_bytes,
     compute_recommended_wsl_memory_bytes,
 )
 
@@ -53,7 +54,7 @@ def is_unc_or_network_path(path: Path) -> bool:
 
 def detect_wsl_vm_working_set_bytes() -> int:
     """Inspect VmmemWSL held pages so WSL2 held RAM is not double-penalized (§6.3)."""
-    if os.name != "nt":
+    if not sys.platform.startswith("win"):
         return 0
     total_ws = 0
     for proc in psutil.process_iter(["name"]):
@@ -78,26 +79,33 @@ def probe_host_hardware(
     ram_total = int(vm.total)
     ram_avail = int(vm.available)
     logical_cores = int(psutil.cpu_count(logical=True) or 2)
-    is_wsl2_host = platform.system().lower() == "windows"
+    is_wsl2_host = sys.platform.startswith("win")
 
     wsl_ws = detect_wsl_vm_working_set_bytes() if is_wsl2_host else 0
-    rec_wsl_mem = compute_recommended_wsl_memory_bytes(ram_total) if is_wsl2_host else ram_total
-    eff_ram = (
-        compute_effective_host_ram_bytes(
+    if is_wsl2_host:
+        rec_wsl_mem = compute_recommended_wsl_memory_bytes(ram_total)
+        eff_ram = compute_effective_host_ram_bytes(
             ram_avail,
             wsl_vm_working_set_bytes=wsl_ws,
             wsl_memory_limit_bytes=wsl_memory_limit_bytes or rec_wsl_mem,
         )
-        if is_wsl2_host
-        else ram_avail
-    )
+    else:
+        host_reserve = compute_host_reserve_bytes(ram_total, is_wsl2=False)
+        rec_wsl_mem = max(min(ram_total, 4 * (1024**3)), ram_total - host_reserve)
+        eff_ram = min(ram_avail, rec_wsl_mem)
 
     mem_warning: str | None = None
-    if is_wsl2_host and eff_ram < int(0.85 * rec_wsl_mem):
-        mem_warning = (
-            f"Background Windows apps leave only {eff_ram / (1024**3):.1f} GiB available "
-            f"(target WSL_memory={rec_wsl_mem / (1024**3):.1f} GiB). Close heavy apps before running."
-        )
+    if eff_ram < int(0.85 * rec_wsl_mem):
+        if is_wsl2_host:
+            mem_warning = (
+                f"Background Windows apps leave only {eff_ram / (1024**3):.1f} GiB available "
+                f"(target WSL_memory={rec_wsl_mem / (1024**3):.1f} GiB). Close heavy apps before running."
+            )
+        else:
+            mem_warning = (
+                f"Background apps leave only {eff_ram / (1024**3):.1f} GiB available "
+                f"(target container memory={rec_wsl_mem / (1024**3):.1f} GiB). Close heavy apps before running."
+            )
 
     scr_target = scratch_path if (scratch_path is not None and scratch_path.exists()) else Path.home()
     exp_target = export_path if (export_path is not None and export_path.exists()) else Path.home()

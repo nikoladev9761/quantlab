@@ -15,6 +15,7 @@ from quantlab_core.gate_kernel.split import (
     scoring_doc_ids_for_task,
 )
 from quantlab_core.gate_kernel.topic_slices import (
+    CANONICAL_MMLU_TASKS,
     TOPIC_TASK_PREFIXES,
     auto_enables_extended,
     collect_topic_items,
@@ -22,6 +23,7 @@ from quantlab_core.gate_kernel.topic_slices import (
 )
 
 __all__ = [
+    "CANONICAL_MMLU_TASKS",
     "GATE_CONSTANTS",
     "TOPIC_TASK_PREFIXES",
     "PartitionedOutcomes",

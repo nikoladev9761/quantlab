@@ -8,6 +8,7 @@ import os
 import queue
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -26,7 +27,7 @@ from quantlab_core.ir.exam import (
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    part = path.with_name(f".{path.name}.{os.getpid()}.part")
+    part = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.part")
     try:
         with part.open("w", encoding="utf-8") as fh:
             fh.write(json.dumps(payload, indent=2, sort_keys=True))
@@ -127,43 +128,69 @@ class JobStore:
         self.comparisons_dir = self.store_dir / "comparisons"
         self.state_path = self.store_dir / "client_state.json"
         self._cache_lock = threading.Lock()
+        self._io_lock = threading.Lock()
         self._setup_completed_cache: bool | None = None
         self._jobs_cache: dict[str, StoredJobRecord] = {}
         self._exams_cache: dict[str, ExamReportCard] = {}
-        self._write_queue: queue.Queue[Callable[[], None]] = queue.Queue()
+        self._write_queue: queue.Queue[
+            tuple[Callable[[], None], threading.Event | None, list[BaseException] | None]
+        ] = queue.Queue()
         self._writer_thread: threading.Thread | None = None
 
-    def _ensure_writer_started(self) -> None:
-        with self._cache_lock:
-            if self._writer_thread is not None and self._writer_thread.is_alive():
-                return
+    def _ensure_writer_started_locked(self) -> None:
+        if self._writer_thread is not None and self._writer_thread.is_alive():
+            return
 
-            def _drain() -> None:
-                while True:
-                    task = self._write_queue.get()
-                    try:
+        def _drain() -> None:
+            while True:
+                task, done_ev, err_box = self._write_queue.get()
+                try:
+                    with self._io_lock:
                         task()
-                    except OSError:
-                        pass
-                    finally:
-                        self._write_queue.task_done()
+                except BaseException as exc:  # noqa: BLE001 - capture for sync callers or isolate async OSError
+                    if err_box is not None:
+                        err_box.append(exc)
+                finally:
+                    if done_ev is not None:
+                        done_ev.set()
+                    self._write_queue.task_done()
 
-            t = threading.Thread(target=_drain, daemon=True, name="ql-jobstore-writer")
-            t.start()
-            self._writer_thread = t
+        t = threading.Thread(target=_drain, daemon=True, name="ql-jobstore-writer")
+        t.start()
+        self._writer_thread = t
 
-    def _enqueue_write(self, fn: Callable[[], None]) -> None:
-        self._ensure_writer_started()
-        self._write_queue.put(fn)
+    def _enqueue_write_locked(
+        self,
+        fn: Callable[[], None],
+        *,
+        sync: bool,
+    ) -> tuple[threading.Event | None, list[BaseException] | None]:
+        self._ensure_writer_started_locked()
+        if sync:
+            done = threading.Event()
+            err_box: list[BaseException] = []
+            self._write_queue.put((fn, done, err_box))
+            return done, err_box
+        self._write_queue.put((fn, None, None))
+        return None, None
+
+    @staticmethod
+    def _wait_sync_write(
+        done: threading.Event | None,
+        err_box: list[BaseException] | None,
+    ) -> None:
+        if done is not None:
+            done.wait()
+        if err_box:
+            raise err_box[0]
 
     def flush(self, *, timeout_s: float = 5.0) -> bool:
         """Wait until all queued async disk writes have been atomically persisted."""
         with self._cache_lock:
-            has_writer = self._writer_thread is not None
-        if not has_writer:
-            return True
-        done = threading.Event()
-        self._write_queue.put(done.set)
+            if self._writer_thread is None or not self._writer_thread.is_alive():
+                return True
+            done = threading.Event()
+            self._write_queue.put((lambda: None, done, None))
         return done.wait(timeout=max(0.05, float(timeout_s)))
 
     def is_setup_completed(self) -> bool:
@@ -200,29 +227,39 @@ class JobStore:
         """Persist completion of first-install onboarding so subsequent launches use regular mode."""
         with self._cache_lock:
             self._setup_completed_cache = True
-        return self._write_setup_completed()
+            done, err_box = self._enqueue_write_locked(self._write_setup_completed, sync=True)
+        self._wait_sync_write(done, err_box)
+        return self.state_path
 
     def mark_setup_completed_async(self) -> Path:
         """Non-blocking variant for Qt GUI slots: updates cache immediately and fsyncs off-thread."""
         with self._cache_lock:
             self._setup_completed_cache = True
-        self._enqueue_write(self._write_setup_completed)
+            self._enqueue_write_locked(self._write_setup_completed, sync=False)
         return self.state_path
 
     def save_exam(self, card: ExamReportCard) -> Path:
+        path = self.exams_dir / f"{card.exam_id}.json"
+        payload = asdict(card)
         with self._cache_lock:
             self._exams_cache[card.exam_id] = card
-        path = self.exams_dir / f"{card.exam_id}.json"
-        _atomic_write_json(path, asdict(card))
+            done, err_box = self._enqueue_write_locked(
+                lambda: _atomic_write_json(path, payload),
+                sync=True,
+            )
+        self._wait_sync_write(done, err_box)
         return path
 
     def save_exam_async(self, card: ExamReportCard) -> Path:
         """Non-blocking variant for Qt GUI slots: updates cache immediately and fsyncs off-thread."""
-        with self._cache_lock:
-            self._exams_cache[card.exam_id] = card
         path = self.exams_dir / f"{card.exam_id}.json"
         payload = asdict(card)
-        self._enqueue_write(lambda: _atomic_write_json(path, payload))
+        with self._cache_lock:
+            self._exams_cache[card.exam_id] = card
+            self._enqueue_write_locked(
+                lambda: _atomic_write_json(path, payload),
+                sync=False,
+            )
         return path
 
     def load_exam(self, exam_id: str) -> ExamReportCard | None:
@@ -258,21 +295,30 @@ class JobStore:
 
     def save_job(self, rec: StoredJobRecord) -> Path:
         rec.updated_at_s = time.time()
-        with self._cache_lock:
-            self._jobs_cache[rec.job_id] = self._clone_job(rec)
+        snapshot = self._clone_job(rec)
         path = self.jobs_dir / f"{rec.job_id}.json"
-        _atomic_write_json(path, asdict(rec))
+        payload = asdict(snapshot)
+        with self._cache_lock:
+            self._jobs_cache[rec.job_id] = snapshot
+            done, err_box = self._enqueue_write_locked(
+                lambda: _atomic_write_json(path, payload),
+                sync=True,
+            )
+        self._wait_sync_write(done, err_box)
         return path
 
     def save_job_async(self, rec: StoredJobRecord) -> Path:
         """Non-blocking variant for Qt GUI slots: updates cache immediately and fsyncs off-thread."""
         rec.updated_at_s = time.time()
         snapshot = self._clone_job(rec)
-        with self._cache_lock:
-            self._jobs_cache[rec.job_id] = snapshot
         path = self.jobs_dir / f"{rec.job_id}.json"
         payload = asdict(snapshot)
-        self._enqueue_write(lambda: _atomic_write_json(path, payload))
+        with self._cache_lock:
+            self._jobs_cache[rec.job_id] = snapshot
+            self._enqueue_write_locked(
+                lambda: _atomic_write_json(path, payload),
+                sync=False,
+            )
         return path
 
     def load_job(self, job_id: str) -> StoredJobRecord | None:
@@ -331,12 +377,22 @@ class JobStore:
     def save_comparison(self, job_id: str, view: ExamComparisonView) -> Path:
         """Persist comparison snapshot separately without ever touching sealed report.json."""
         path = self.comparisons_dir / f"{job_id}.json"
-        _atomic_write_json(path, asdict(view))
+        payload = asdict(view)
+        with self._cache_lock:
+            done, err_box = self._enqueue_write_locked(
+                lambda: _atomic_write_json(path, payload),
+                sync=True,
+            )
+        self._wait_sync_write(done, err_box)
         return path
 
     def save_comparison_async(self, job_id: str, view: ExamComparisonView) -> Path:
         """Non-blocking variant for Qt GUI slots: fsyncs comparison snapshot off-thread."""
         path = self.comparisons_dir / f"{job_id}.json"
         payload = asdict(view)
-        self._enqueue_write(lambda: _atomic_write_json(path, payload))
+        with self._cache_lock:
+            self._enqueue_write_locked(
+                lambda: _atomic_write_json(path, payload),
+                sync=False,
+            )
         return path

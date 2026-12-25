@@ -65,6 +65,11 @@ class AsyncModelInspector(QObject):
     finished = Signal(object)  # ModelInspectionOutcome
     failed = Signal(str)
 
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._seq_lock = threading.Lock()
+        self._seq = 0
+
     def inspect_async(
         self,
         model_source: Path | str,
@@ -74,6 +79,14 @@ class AsyncModelInspector(QObject):
         suite: str = "core-v2",
         user_topics: tuple[str, ...] = (),
     ) -> None:
+        with self._seq_lock:
+            self._seq += 1
+            my_seq = self._seq
+
+        def _is_latest() -> bool:
+            with self._seq_lock:
+                return self._seq == my_seq
+
         def _run() -> None:
             try:
                 raw_str = str(model_source).strip()
@@ -97,6 +110,8 @@ class AsyncModelInspector(QObject):
                     suite=suite,
                     user_topics=user_topics,
                 )
+                if not _is_latest():
+                    return
                 self.finished.emit(
                     ModelInspectionOutcome(
                         model_dir=model_dir_ref,
@@ -107,7 +122,8 @@ class AsyncModelInspector(QObject):
                     )
                 )
             except Exception as exc:  # noqa: BLE001 - UI isolation boundary reports unexpected inspect error
-                self.failed.emit(f"{type(exc).__name__}: {exc}")
+                if _is_latest():
+                    self.failed.emit(f"{type(exc).__name__}: {exc}")
 
         threading.Thread(target=_run, daemon=True, name="ql-inspect-bg").start()
 
@@ -134,6 +150,8 @@ class WorkerLauncher(QObject):
         super().__init__(parent)
         self._proc: subprocess.Popen[str] | None = None
         self._launching = False
+        self._launch_gen = 0
+        self._shutdown_gen = 0
         self._pending_lines: list[str] = []
         self._write_lock = threading.Lock()
         self._stop_hb = threading.Event()
@@ -153,9 +171,17 @@ class WorkerLauncher(QObject):
 
     def paths_match(self, source_dir: Path | None, export_dir: Path) -> bool:
         """Return True iff the running worker's bind mounts match normalized (source_dir, export_dir) (F-07)."""
+        lock = getattr(self, "_write_lock", None)
+        if lock is not None:
+            with lock:
+                cur_source = self._source_dir
+                cur_export = self._export_dir
+        else:
+            cur_source = self._source_dir
+            cur_export = self._export_dir
         return (
-            self._norm_path(self._source_dir) == self._norm_path(source_dir)
-            and self._norm_path(self._export_dir) == self._norm_path(export_dir)
+            self._norm_path(cur_source) == self._norm_path(source_dir)
+            and self._norm_path(cur_export) == self._norm_path(export_dir)
         )
 
     @property
@@ -176,13 +202,15 @@ class WorkerLauncher(QObject):
             if self._launching or (self._proc is not None and self._proc.poll() is None):
                 raise RuntimeError("Worker process is already running")
             self._launching = True
+            self._launch_gen += 1
+            my_gen = self._launch_gen
             self._pending_lines.clear()
-
-        self._export_dir = export_dir
-        self._source_dir = source_dir
-        self._scratch_dir = scratch_dir or export_dir
-        self._host_status_interval_s = max(0.2, float(host_status_interval_s))
-        self._stop_hb.clear()
+            stop_hb = threading.Event()
+            self._stop_hb = stop_hb
+            self._export_dir = export_dir
+            self._source_dir = source_dir
+            self._scratch_dir = scratch_dir or export_dir
+            self._host_status_interval_s = max(0.2, float(host_status_interval_s))
         cmd_list = list(cmd)
 
         def _launch_and_read() -> None:
@@ -200,32 +228,63 @@ class WorkerLauncher(QObject):
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 with self._write_lock:
-                    self._launching = False
-                    self._pending_lines.clear()
+                    if my_gen == self._launch_gen:
+                        self._launching = False
+                        self._pending_lines.clear()
                 self.error_received.emit(
                     ErrorEvent(code="E_WORKER_LAUNCH", message=str(exc), fatal=True)
                 )
                 self.process_exited.emit(-1)
                 return
 
+            aborted_during_launch = False
             with self._write_lock:
-                self._proc = proc
-                self._launching = False
-                if proc.stdin is not None and self._pending_lines:
-                    for pending in self._pending_lines:
-                        proc.stdin.write(pending)
-                    proc.stdin.flush()
-                    self._pending_lines.clear()
+                if my_gen <= self._shutdown_gen or my_gen != self._launch_gen:
+                    if my_gen == self._launch_gen:
+                        self._launching = False
+                        self._pending_lines.clear()
+                    aborted_during_launch = True
+                else:
+                    self._proc = proc
+                    self._launching = False
+                    if proc.stdin is not None and self._pending_lines:
+                        try:
+                            for pending in self._pending_lines:
+                                proc.stdin.write(pending)
+                            proc.stdin.flush()
+                        except (OSError, ValueError):
+                            pass
+                        self._pending_lines.clear()
+
+            if aborted_during_launch:
+                stop_hb.set()
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except (OSError, subprocess.SubprocessError):
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                finally:
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+                return
 
             self._stderr_thread = threading.Thread(
-                target=self._read_stderr_loop, daemon=True, name="ql-worker-stderr"
+                target=self._read_stderr_loop, args=(proc,), daemon=True, name="ql-worker-stderr"
             )
             self._stderr_thread.start()
             self._hb_thread = threading.Thread(
-                target=self._host_status_loop, daemon=True, name="ql-worker-hb"
+                target=self._host_status_loop, args=(proc, stop_hb), daemon=True, name="ql-worker-hb"
             )
             self._hb_thread.start()
-            self._read_stdout_loop()
+            self._read_stdout_loop(proc, stop_hb)
 
         self._reader_thread = threading.Thread(
             target=_launch_and_read, daemon=True, name="ql-worker-reader"
@@ -240,8 +299,11 @@ class WorkerLauncher(QObject):
                 return
             if self._proc is None or self._proc.stdin is None or self._proc.poll() is not None:
                 return
-            self._proc.stdin.write(line)
-            self._proc.stdin.flush()
+            try:
+                self._proc.stdin.write(line)
+                self._proc.stdin.flush()
+            except (OSError, ValueError):
+                return
 
     def send_hello(self, client_version: str = "0.1.0") -> None:
         self._send_msg(HelloRequest(client_version=client_version))
@@ -256,8 +318,11 @@ class WorkerLauncher(QObject):
         self._send_msg(CancelJobRequest(job_id=job_id, reason=reason))
 
     def send_host_status_now(self) -> None:
-        exp_path = self._export_dir if self._export_dir.exists() else Path.home()
-        scr_path = self._scratch_dir if self._scratch_dir.exists() else Path.home()
+        with self._write_lock:
+            exp_dir = self._export_dir
+            scr_dir = self._scratch_dir
+        exp_path = exp_dir if exp_dir.exists() else Path.home()
+        scr_path = scr_dir if scr_dir.exists() else Path.home()
         exp_free = int(shutil.disk_usage(exp_path).free)
         scr_free = int(shutil.disk_usage(scr_path).free)
         ram_avail = int(psutil.virtual_memory().available)
@@ -272,9 +337,13 @@ class WorkerLauncher(QObject):
             )
         )
 
-    def _host_status_loop(self) -> None:
-        while not self._stop_hb.wait(self._host_status_interval_s):
-            if not self.is_running:
+    def _host_status_loop(
+        self,
+        proc: subprocess.Popen[str],
+        stop_hb: threading.Event,
+    ) -> None:
+        while not stop_hb.wait(self._host_status_interval_s):
+            if proc.poll() is not None:
                 break
             try:
                 self.send_host_status_now()
@@ -306,9 +375,8 @@ class WorkerLauncher(QObject):
         elif isinstance(ev, ErrorEvent):
             self.error_received.emit(ev)
 
-    def _read_stderr_loop(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stderr is None:
+    def _read_stderr_loop(self, proc: subprocess.Popen[str]) -> None:
+        if proc.stderr is None:
             return
         try:
             for raw_line in proc.stderr:
@@ -317,10 +385,18 @@ class WorkerLauncher(QObject):
                     self.stderr_line_received.emit(line)
         except (OSError, ValueError):
             return
+        finally:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
 
-    def _read_stdout_loop(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stdout is None:
+    def _read_stdout_loop(
+        self,
+        proc: subprocess.Popen[str],
+        stop_hb: threading.Event,
+    ) -> None:
+        if proc.stdout is None:
             return
         try:
             for raw_line in proc.stdout:
@@ -334,13 +410,24 @@ class WorkerLauncher(QObject):
                         ErrorEvent(code="E_PROTOCOL_DECODE", message=str(exc), fatal=False)
                     )
         finally:
-            self._stop_hb.set()
+            stop_hb.set()
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
             rc = proc.wait()
-            self.process_exited.emit(int(rc))
+            with self._write_lock:
+                is_current = self._proc is proc
+                if is_current:
+                    self._proc = None
+            if is_current:
+                self.process_exited.emit(int(rc))
 
     def shutdown(self, *, timeout_s: float = 5.0) -> int | None:
-        self._stop_hb.set()
-        deadline = time.monotonic() + 2.0
+        with self._write_lock:
+            self._shutdown_gen = max(self._shutdown_gen, self._launch_gen)
+            self._stop_hb.set()
+        deadline = time.monotonic() + max(0.2, float(timeout_s))
         while True:
             with self._write_lock:
                 launching = self._launching
@@ -370,4 +457,6 @@ class WorkerLauncher(QObject):
                         proc.wait(timeout=2.0)
             return proc.returncode
         finally:
-            self._proc = None
+            with self._write_lock:
+                if self._proc is proc:
+                    self._proc = None

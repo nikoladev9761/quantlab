@@ -18,6 +18,7 @@ from typing import Any
 
 from quantlab_core.control_kernel import DAGState, PipelineDAGKernel, StageNode
 from quantlab_core.gate_kernel import (
+    CANONICAL_MMLU_TASKS,
     WeightedAlphaLedger,
     check_block_futility,
     evaluate_gate,
@@ -211,13 +212,74 @@ class PipelineRunner:
         out: dict[str, list[PerItemOutcome]] = {}
         missing: list[str] = []
         is_whole = limit is None
+        cached_mmlu_subjects: dict[str, list[PerItemOutcome]] = {}
+        uncached_mmlu_subjects: list[str] = []
+        reconstruct_mmlu = False
+
+        canonical_mmlu_by_short = {
+            s[len("mmlu_") :]: s for s in CANONICAL_MMLU_TASKS
+        }
+
+        def _normalize_mmlu_stratum(raw_stratum: str) -> str | None:
+            if raw_stratum in canonical_mmlu_by_short.values():
+                return raw_stratum
+            if raw_stratum.startswith("mmlu_"):
+                return raw_stratum
+            return canonical_mmlu_by_short.get(raw_stratum)
+
+        def _assemble_mmlu(
+            subjects_map: Mapping[str, Sequence[PerItemOutcome]],
+        ) -> list[PerItemOutcome]:
+            merged: list[PerItemOutcome] = []
+            for subj_name, sub_items in sorted(subjects_map.items()):
+                for it in sub_items:
+                    stratum = _normalize_mmlu_stratum(it.stratum) or subj_name
+                    merged.append(
+                        PerItemOutcome(
+                            task_id="mmlu",
+                            doc_id=it.doc_id,
+                            prompt_sha256_64=it.prompt_sha256_64,
+                            correct=it.correct,
+                            chance=it.chance,
+                            stratum=stratum,
+                        )
+                    )
+            merged.sort(key=lambda it: (it.stratum, it.doc_id, it.prompt_sha256_64))
+            return merged
+
         for t in tasks:
             if cancel_token is not None:
                 cancel_token.check()
             hit = self.baseline_cache.get(topo.behavior_fingerprint, numerics_key, t) if is_whole else None
             if hit is not None:
                 out[t] = hit
-            else:
+                continue
+            if is_whole and t == "mmlu":
+                for subj in CANONICAL_MMLU_TASKS:
+                    sub_hit = self.baseline_cache.get(topo.behavior_fingerprint, numerics_key, subj)
+                    if sub_hit is not None:
+                        cached_mmlu_subjects[subj] = sub_hit
+                if cached_mmlu_subjects:
+                    uncached_mmlu_subjects = [
+                        s for s in CANONICAL_MMLU_TASKS if s not in cached_mmlu_subjects
+                    ]
+                    if not uncached_mmlu_subjects:
+                        assembled = _assemble_mmlu(cached_mmlu_subjects)
+                        out["mmlu"] = assembled
+                        self.baseline_cache.put(
+                            topo.behavior_fingerprint,
+                            numerics_key,
+                            "mmlu",
+                            assembled,
+                            is_whole_task=True,
+                        )
+                    else:
+                        reconstruct_mmlu = True
+                        for subj in uncached_mmlu_subjects:
+                            if subj not in missing:
+                                missing.append(subj)
+                    continue
+            if t not in missing:
                 missing.append(t)
 
         if missing:
@@ -229,7 +291,59 @@ class PipelineRunner:
                 return self.daemon.evaluate_baseline(model_source, topo, missing, limit=limit)
 
             evaluated = run_with_gpu_oom_retry(_eval_base, max_retries=1, cancel_token=cancel_token)
+            uncached_mmlu_set = set(uncached_mmlu_subjects)
+            requested_tasks_set = set(tasks)
+
+            if reconstruct_mmlu:
+                for subj in uncached_mmlu_subjects:
+                    if subj in evaluated:
+                        cached_mmlu_subjects[subj] = evaluated[subj]
+                        self.baseline_cache.put(
+                            topo.behavior_fingerprint,
+                            numerics_key,
+                            subj,
+                            evaluated[subj],
+                            is_whole_task=True,
+                        )
+                if "mmlu" in evaluated:
+                    by_stratum: dict[str, list[PerItemOutcome]] = {}
+                    for it in evaluated["mmlu"]:
+                        norm_s = _normalize_mmlu_stratum(it.stratum)
+                        if norm_s is not None:
+                            by_stratum.setdefault(norm_s, []).append(it)
+                    for subj, items in by_stratum.items():
+                        if subj not in cached_mmlu_subjects:
+                            cached_mmlu_subjects[subj] = items
+                            self.baseline_cache.put(
+                                topo.behavior_fingerprint,
+                                numerics_key,
+                                subj,
+                                [
+                                    PerItemOutcome(
+                                        task_id=subj,
+                                        doc_id=it.doc_id,
+                                        prompt_sha256_64=it.prompt_sha256_64,
+                                        correct=it.correct,
+                                        chance=it.chance,
+                                        stratum=subj,
+                                    )
+                                    for it in items
+                                ],
+                                is_whole_task=True,
+                            )
+                assembled = _assemble_mmlu(cached_mmlu_subjects)
+                out["mmlu"] = assembled
+                self.baseline_cache.put(
+                    topo.behavior_fingerprint,
+                    numerics_key,
+                    "mmlu",
+                    assembled,
+                    is_whole_task=True,
+                )
+
             for tname, outcomes in evaluated.items():
+                if reconstruct_mmlu and (tname == "mmlu" or (tname in uncached_mmlu_set and tname not in requested_tasks_set)):
+                    continue
                 out[tname] = outcomes
                 self.baseline_cache.put(
                     topo.behavior_fingerprint,
@@ -238,6 +352,29 @@ class PipelineRunner:
                     outcomes,
                     is_whole_task=is_whole,
                 )
+                if tname == "mmlu" and is_whole:
+                    by_stratum_full: dict[str, list[PerItemOutcome]] = {}
+                    for it in outcomes:
+                        norm_s = _normalize_mmlu_stratum(it.stratum)
+                        if norm_s is not None:
+                            by_stratum_full.setdefault(norm_s, []).append(
+                                PerItemOutcome(
+                                    task_id=norm_s,
+                                    doc_id=it.doc_id,
+                                    prompt_sha256_64=it.prompt_sha256_64,
+                                    correct=it.correct,
+                                    chance=it.chance,
+                                    stratum=norm_s,
+                                )
+                            )
+                    for subj, sub_items in by_stratum_full.items():
+                        self.baseline_cache.put(
+                            topo.behavior_fingerprint,
+                            numerics_key,
+                            subj,
+                            sub_items,
+                            is_whole_task=True,
+                        )
         return out
 
     def run_job(
@@ -576,21 +713,23 @@ class PipelineRunner:
 
                     if not eff_budget.allows_start():
                         if not in_flight:
-                            for sid, node in dag_state.nodes.items():
-                                if sid not in dag_state.completed and node.track_id not in dag_state.failed_tracks:
-                                    job_res.track_errors[node.track_id] = (
-                                        f"{BudgetExhaustedError.__name__}: Wall-clock budget exhausted"
-                                    )
+                            with state_lock:
+                                for sid, node in dag_state.nodes.items():
+                                    if sid not in dag_state.completed and node.track_id not in dag_state.failed_tracks:
+                                        job_res.track_errors[node.track_id] = (
+                                            f"{BudgetExhaustedError.__name__}: Wall-clock budget exhausted"
+                                        )
                             break
                     else:
                         dag_state, started = PipelineDAGKernel.schedule_ready(dag_state, time.monotonic())
                         if not started and not in_flight:
-                            for sid, node in dag_state.nodes.items():
-                                if sid not in dag_state.completed and node.track_id not in dag_state.failed_tracks:
-                                    job_res.track_errors.setdefault(
-                                        node.track_id,
-                                        "E_RESOURCE_CAPACITY: Stage 5D resource footprint exceeds host capacity",
-                                    )
+                            with state_lock:
+                                for sid, node in dag_state.nodes.items():
+                                    if sid not in dag_state.completed and node.track_id not in dag_state.failed_tracks:
+                                        job_res.track_errors.setdefault(
+                                            node.track_id,
+                                            "E_RESOURCE_CAPACITY: Stage 5D resource footprint exceeds host capacity",
+                                        )
                             break
 
                         for node in started:
@@ -608,7 +747,29 @@ class PipelineRunner:
                                             estimated_seconds=10.0,
                                         )
                                     )
-                                fut = pool.submit(fn)
+                                begin_bg = getattr(self.daemon, "begin_background_io", None)
+                                end_bg = getattr(self.daemon, "end_background_io", None)
+                                if callable(begin_bg):
+                                    begin_bg()
+
+                                def _run_cpu_tracked(
+                                    _fn: Callable[[], None] = fn,
+                                    _end_bg: Any = end_bg,
+                                ) -> None:
+                                    try:
+                                        _fn()
+                                    finally:
+                                        if callable(_end_bg):
+                                            _end_bg()
+
+                                try:
+                                    fut = pool.submit(_run_cpu_tracked)
+                                except Exception:
+                                    if callable(end_bg):
+                                        end_bg()
+                                    raise
+                                # Once submitted, _run_async_pub owns handle cleanup in its finally block
+                                pending_async_cleanup.pop(node.stage_id, None)
                                 in_flight[fut] = (node, t_stage, 0.0)
                                 continue
 
@@ -786,10 +947,13 @@ class PipelineRunner:
                 # Drain any remaining in-flight futures and reclaim any unstarted async /dev/shm handles
                 for fut in list(in_flight.keys()):
                     with contextlib.suppress(Exception):
-                        fut.result()
-                for cleanup_fn in pending_async_cleanup.values():
+                        ret = fut.result()
+                        if isinstance(ret, tuple) and len(ret) == 3 and callable(ret[2]):
+                            ret[2]()
+                for cleanup_fn in list(pending_async_cleanup.values()):
                     with contextlib.suppress(Exception):
                         cleanup_fn()
+                pending_async_cleanup.clear()
 
         if cancelled or (cancel_token is not None and cancel_token.is_cancelled):
             job_res.status = "CANCELLED"
@@ -972,23 +1136,24 @@ class PipelineRunner:
                 history.append(redact_candidate_view(cand_res))
 
                 if event_callback is not None:
-                    event_callback(
-                        CandidateResultEvent(
-                            job_id=job.job_id,
-                            candidate_id=cand_id,
-                            codec_id=track.codec_id,
-                            variant_id=recipe.variant_id,
-                            recipe_summary={
-                                "global_defaults": recipe.global_defaults,
-                                "rationale": recipe.rationale,
-                            },
-                            artifact_bytes=est_bytes,
-                            status=decision.status,
-                            lb_avg=decision.lb_avg,
-                            ratio_avg=decision.ratio_avg,
-                            alpha_used=decision.alpha_used,
+                    with lock:
+                        event_callback(
+                            CandidateResultEvent(
+                                job_id=job.job_id,
+                                candidate_id=cand_id,
+                                codec_id=track.codec_id,
+                                variant_id=recipe.variant_id,
+                                recipe_summary={
+                                    "global_defaults": recipe.global_defaults,
+                                    "rationale": recipe.rationale,
+                                },
+                                artifact_bytes=est_bytes,
+                                status=decision.status,
+                                lb_avg=decision.lb_avg,
+                                ratio_avg=decision.ratio_avg,
+                                alpha_used=decision.alpha_used,
+                            )
                         )
-                    )
 
                 if decision.passed and job.publish:
                     art_id = f"{track.codec_id}-{recipe.variant_id.replace('+', '_')}"

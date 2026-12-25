@@ -7,8 +7,9 @@ import json
 import os
 import secrets
 import shutil
+import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -37,21 +38,50 @@ from quantlab_core.report import (
 from quantlab_engine.codecs.base_helpers import os_replace_with_retry, sha256_file_dontneed
 
 _CROCKFORD_B32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+_ULID_LOCK = threading.Lock()
 _LAST_ULID_MS = 0
 _LAST_ULID_RAND = 0
+
+_ACTIVE_PUBLISH_LOCK = threading.Lock()
+_ACTIVE_PUBLISH_COUNTS: dict[Path, int] = {}
+_FINAL_DIR_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _resolve_path_safe(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:
+        return path
+
+
+def _is_active_publish_path(path: Path) -> bool:
+    resolved = _resolve_path_safe(path)
+    with _ACTIVE_PUBLISH_LOCK:
+        return _ACTIVE_PUBLISH_COUNTS.get(resolved, 0) > 0
+
+
+def _get_final_dir_lock(path: Path) -> threading.Lock:
+    resolved = _resolve_path_safe(path)
+    with _ACTIVE_PUBLISH_LOCK:
+        lk = _FINAL_DIR_LOCKS.get(resolved)
+        if lk is None:
+            lk = threading.Lock()
+            _FINAL_DIR_LOCKS[resolved] = lk
+        return lk
 
 
 def generate_ulid() -> str:
     """Generate a 26-character monotonic Crockford Base32 ULID using stdlib only."""
     global _LAST_ULID_MS, _LAST_ULID_RAND
-    now_ms = int(time.time() * 1000)
-    if now_ms <= _LAST_ULID_MS:
-        _LAST_ULID_RAND += 1
-        rand80 = _LAST_ULID_RAND & ((1 << 80) - 1)
-    else:
-        _LAST_ULID_MS = now_ms
-        rand80 = secrets.randbits(80)
-        _LAST_ULID_RAND = rand80
+    with _ULID_LOCK:
+        now_ms = int(time.time() * 1000)
+        if now_ms <= _LAST_ULID_MS:
+            _LAST_ULID_RAND += 1
+            rand80 = _LAST_ULID_RAND & ((1 << 80) - 1)
+        else:
+            _LAST_ULID_MS = now_ms
+            rand80 = secrets.randbits(80)
+            _LAST_ULID_RAND = rand80
 
     val = (now_ms << 80) | rand80
     chars = ["0"] * 26
@@ -102,15 +132,32 @@ def verify_sealed_artifact_dir(
         return None
 
 
-def purge_unsealed_staging(root_dir: Path) -> list[Path]:
+def purge_unsealed_staging(
+    root_dir: Path,
+    *,
+    skip_paths: Collection[Path] = (),
+    include_root_parts: bool = True,
+    skip_fn: Callable[[Path], bool] | None = None,
+) -> list[Path]:
     """Delete unsealed .staging-* dirs, orphan .part files, and incomplete artifact dirs (§4.2, §9.1)."""
     purged: list[Path] = []
     if not root_dir.exists():
         return purged
 
+    resolved_skips: set[Path] = {_resolve_path_safe(sp) for sp in skip_paths}
+
+    def _is_skipped(candidate: Path) -> bool:
+        if resolved_skips and _resolve_path_safe(candidate) in resolved_skips:
+            return True
+        return bool(skip_fn is not None and skip_fn(candidate))
+
     # 1. Purge all unsealed .staging-* directories
     for entry in sorted(root_dir.rglob(".staging-*")):
+        if _is_skipped(entry):
+            continue
         if entry.is_dir() and not (entry / "ARTIFACT_VERIFIED.json").is_file():
+            if _is_skipped(entry):
+                continue
             shutil.rmtree(entry, ignore_errors=True)
             purged.append(entry)
 
@@ -119,23 +166,31 @@ def purge_unsealed_staging(root_dir: Path) -> list[Path]:
     for child in sorted(root_dir.iterdir()):
         if not child.is_dir() or child.name.startswith("."):
             continue
+        if _is_skipped(child):
+            continue
         if (child / "ARTIFACT_VERIFIED.json").is_file():
             continue
-        has_artifact_markers = (
-            (child / "report.json").exists()
-            or any(child.glob("*.part"))
-            or any(child.glob("*.safetensors"))
-            or any(child.glob("*.gguf"))
-        )
-        if has_artifact_markers:
-            shutil.rmtree(child, ignore_errors=True)
-            purged.append(child)
+        with _get_final_dir_lock(child):
+            if not child.is_dir() or _is_skipped(child):
+                continue
+            if (child / "ARTIFACT_VERIFIED.json").is_file():
+                continue
+            has_artifact_markers = (
+                (child / "report.json").exists()
+                or any(child.glob("*.part"))
+                or any(child.glob("*.safetensors"))
+                or any(child.glob("*.gguf"))
+            )
+            if has_artifact_markers:
+                shutil.rmtree(child, ignore_errors=True)
+                purged.append(child)
 
     # 3. Purge stray .part files directly under root_dir (e.g. interrupted ledger/manifest writes)
-    for part in sorted(root_dir.glob("*.part")):
-        if part.is_file():
-            part.unlink(missing_ok=True)
-            purged.append(part)
+    if include_root_parts:
+        for part in sorted(root_dir.glob("*.part")):
+            if part.is_file() and not _is_skipped(part):
+                part.unlink(missing_ok=True)
+                purged.append(part)
 
     return purged
 
@@ -146,25 +201,28 @@ def write_distilled_items_gz(
 ) -> str:
     """Persist distilled uint8 correctness records to items/candidate.jsonl.gz (~180 KB)."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dest_path.with_suffix(".gz.part")
-    with gzip.open(tmp_path, "wt", encoding="utf-8") as gz:
-        for task_id in sorted(items_by_task.keys()):
-            for it in items_by_task[task_id]:
-                gz.write(
-                    json.dumps(
-                        {
-                            "t": it.task_id,
-                            "d": int(it.doc_id),
-                            "h": it.prompt_sha256_64,
-                            "c": int(it.correct),
-                            "p": float(it.chance),
-                            "s": it.stratum,
-                        },
-                        separators=(",", ":"),
+    tmp_path = dest_path.with_name(f".{dest_path.name}.{generate_ulid()}.part")
+    try:
+        with gzip.open(tmp_path, "wt", encoding="utf-8") as gz:
+            for task_id in sorted(items_by_task.keys()):
+                for it in items_by_task[task_id]:
+                    gz.write(
+                        json.dumps(
+                            {
+                                "t": it.task_id,
+                                "d": int(it.doc_id),
+                                "h": it.prompt_sha256_64,
+                                "c": int(it.correct),
+                                "p": float(it.chance),
+                                "s": it.stratum,
+                            },
+                            separators=(",", ":"),
+                        )
+                        + "\n"
                     )
-                    + "\n"
-                )
-    os_replace_with_retry(tmp_path, dest_path)
+        os_replace_with_retry(tmp_path, dest_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
     return sha256_file_dontneed(dest_path)
 
 
@@ -218,7 +276,6 @@ class LocalExportStore(ArtifactStore):
     ) -> tuple[SealedArtifact, Report]:
         job_dir = self.export_root / job_id
         job_dir.mkdir(parents=True, exist_ok=True)
-        purge_unsealed_staging(job_dir)
 
         # Invariant 1: Independent GateKernel + >=4-bit + full-suite verification BEFORE any disk write
         decision = verify_publish_allowed(
@@ -231,10 +288,22 @@ class LocalExportStore(ArtifactStore):
         )
 
         staging_dir = job_dir / f".staging-{generate_ulid()}"
-        staging_dir.mkdir(parents=True, exist_ok=True)
         final_dir = job_dir / artifact_id
+        staging_resolved = _resolve_path_safe(staging_dir)
+        final_resolved = _resolve_path_safe(final_dir)
+
+        with _ACTIVE_PUBLISH_LOCK:
+            _ACTIVE_PUBLISH_COUNTS[staging_resolved] = _ACTIVE_PUBLISH_COUNTS.get(staging_resolved, 0) + 1
+            _ACTIVE_PUBLISH_COUNTS[final_resolved] = _ACTIVE_PUBLISH_COUNTS.get(final_resolved, 0) + 1
 
         try:
+            purge_unsealed_staging(
+                job_dir,
+                skip_fn=_is_active_publish_path,
+                include_root_parts=False,
+            )
+            staging_dir.mkdir(parents=True, exist_ok=True)
+
             # 1. Materialize weights cleanly into staging_dir (raises GateIntegrityError on drift)
             written_paths = codec.persist_artifact(candidate, staging_dir, ctx)
             _ = written_paths
@@ -335,9 +404,6 @@ class LocalExportStore(ArtifactStore):
             )
 
             # 4. Atomic staging rename with Defender backoff, then fsync seal ARTIFACT_VERIFIED.json LAST
-            if final_dir.exists():
-                shutil.rmtree(final_dir, ignore_errors=True)
-            os_replace_with_retry(staging_dir, final_dir)
             verified_path = final_dir / "ARTIFACT_VERIFIED.json"
             verified_payload = {
                 "job_id": job_id,
@@ -348,10 +414,14 @@ class LocalExportStore(ArtifactStore):
                 "total_bytes": total_bytes,
                 "file_sha256": file_sha256,
             }
-            atomic_write_text_with_retry(
-                verified_path,
-                json.dumps(verified_payload, indent=2, sort_keys=True),
-            )
+            with _get_final_dir_lock(final_resolved):
+                if final_dir.exists():
+                    shutil.rmtree(final_dir, ignore_errors=True)
+                os_replace_with_retry(staging_dir, final_dir)
+                atomic_write_text_with_retry(
+                    verified_path,
+                    json.dumps(verified_payload, indent=2, sort_keys=True),
+                )
 
             return (
                 SealedArtifact(
@@ -372,3 +442,19 @@ class LocalExportStore(ArtifactStore):
         except Exception:
             shutil.rmtree(staging_dir, ignore_errors=True)
             raise
+        finally:
+            with _ACTIVE_PUBLISH_LOCK:
+                for p in (staging_resolved, final_resolved):
+                    cnt = _ACTIVE_PUBLISH_COUNTS.get(p, 0) - 1
+                    if cnt <= 0:
+                        _ACTIVE_PUBLISH_COUNTS.pop(p, None)
+                    else:
+                        _ACTIVE_PUBLISH_COUNTS[p] = cnt
+                if len(_FINAL_DIR_LOCKS) > 256:
+                    stale_keys = [
+                        k
+                        for k, lk in _FINAL_DIR_LOCKS.items()
+                        if k not in _ACTIVE_PUBLISH_COUNTS and not lk.locked()
+                    ]
+                    for k in stale_keys:
+                        _FINAL_DIR_LOCKS.pop(k, None)

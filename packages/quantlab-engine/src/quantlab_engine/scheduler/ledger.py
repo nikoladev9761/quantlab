@@ -60,11 +60,14 @@ def save_job_ledger(job_dir: Path, ledger: JobLedger) -> Path:
     ledger.updated_at_s = time.time()
     path = job_dir / "ledger.json"
     part = job_dir / f".ledger-{generate_ulid()}.json.part"
-    with part.open("w", encoding="utf-8") as fh:
-        fh.write(json.dumps(asdict(ledger), indent=2, sort_keys=True))
-        fh.flush()
-        os.fsync(fh.fileno())
-    os_replace_with_retry(part, path)
+    try:
+        with part.open("w", encoding="utf-8") as fh:
+            fh.write(json.dumps(asdict(ledger), indent=2, sort_keys=True))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os_replace_with_retry(part, path)
+    finally:
+        part.unlink(missing_ok=True)
     return path
 
 

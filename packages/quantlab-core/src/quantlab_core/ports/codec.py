@@ -56,6 +56,7 @@ class LayerWeightBatch:
     layer_name: str
     tensors: dict[str, Any]  # torch.Tensor | numpy.ndarray
     compressed_sha256: dict[str, str] = field(default_factory=dict)
+    activation_fake_quant: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass

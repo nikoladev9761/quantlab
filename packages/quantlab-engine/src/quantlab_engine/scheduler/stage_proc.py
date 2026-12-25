@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from quantlab_engine.scheduler.budget import BudgetExhaustedError
-from quantlab_engine.scheduler.cancel import CancelToken, JobCancelledError
+from quantlab_engine.scheduler.cancel import CancelToken, JobCancelledError, _terminate_proc_group
 
 E_HOST_OOM = "E_HOST_OOM"
 E_GPU_OOM = "E_GPU_OOM"
@@ -72,13 +72,10 @@ def classify_process_exit(returncode: int, stderr: str) -> str:
     return E_TOOL_FAILED
 
 
-def _posix_oom_preexec() -> None:
+def _set_child_oom_score_adj(pid: int, score: int = 1000) -> None:
+    """Set /proc/<pid>/oom_score_adj from parent without fork-unsafe preexec_fn."""
     try:
-        os.setsid()
-    except OSError:
-        pass
-    try:
-        Path("/proc/self/oom_score_adj").write_text("1000", encoding="utf-8")
+        Path(f"/proc/{pid}/oom_score_adj").write_text(str(score), encoding="utf-8")
     except OSError:
         pass
 
@@ -104,9 +101,12 @@ def run_isolated_subprocess(
         "env": dict(env) if env is not None else None,
     }
     if os.name == "posix":
-        popen_kwargs["preexec_fn"] = _posix_oom_preexec
+        # Use fork-safe C start_new_session instead of Python preexec_fn (avoids multithread fork deadlock)
+        popen_kwargs["start_new_session"] = True
 
     proc = subprocess.Popen(list(cmd), **popen_kwargs)  # type: ignore[arg-type]
+    if os.name == "posix":
+        _set_child_oom_score_adj(proc.pid, 1000)
     if cancel_token is not None:
         cancel_token.register_process(proc)
 
@@ -135,10 +135,10 @@ def run_isolated_subprocess(
     try:
         while proc.poll() is None:
             if cancel_token is not None and cancel_token.is_cancelled:
+                _terminate_proc_group(proc)
                 cancel_token.check()
             if timeout_s is not None and (time.monotonic() - t0) > timeout_s:
-                proc.kill()
-                proc.wait(timeout=2.0)
+                _terminate_proc_group(proc)
                 raise StageExecutionError(
                     E_TOOL_FAILED,
                     f"Command timed out after {timeout_s:.1f}s: {cmd[0]}",
@@ -167,8 +167,9 @@ def run_isolated_subprocess(
     finally:
         if proc.poll() is None:
             with suppress(OSError, subprocess.SubprocessError):
-                proc.kill()
-                proc.wait(timeout=1.0)
+                _terminate_proc_group(proc)
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
         if cancel_token is not None:
             cancel_token.unregister_process(proc)
 

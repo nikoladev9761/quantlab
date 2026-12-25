@@ -79,6 +79,7 @@ def main(argv: list[str] | None = None) -> int:
     exam_p.add_argument("--artifact", type=Path, default=None, help="Optional quantized artifact directory")
     exam_p.add_argument("--codec", default="", help="Codec ID if --artifact is given")
     exam_p.add_argument("--dev-limit", type=int, default=50, help="Item cap per task in dev preview mode")
+    exam_p.add_argument("--batch-size", type=int, default=None, help="Optional batch size override")
 
     eval_p = sub.add_parser("eval-candidate", help="Evaluate persisted artifact via hf-ref-v2 (REPRODUCE.md)")
     eval_p.add_argument("--model", type=Path, required=True, help="Path to source HF model directory")

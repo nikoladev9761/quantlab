@@ -121,5 +121,19 @@ class SingleTaskShmStage:
                     child.unlink(missing_ok=True)
 
     @property
+    def stage_bytes(self) -> int:
+        """Exact bytes currently occupied under eval_tasks staging directory."""
+        if not self.root.exists():
+            return 0
+        total = 0
+        for fp in self.root.rglob("*"):
+            if fp.is_file():
+                try:
+                    total += fp.stat().st_size
+                except OSError:
+                    pass
+        return total
+
+    @property
     def current_shm_bytes(self) -> int:
         return total_shm_quantlab_bytes()

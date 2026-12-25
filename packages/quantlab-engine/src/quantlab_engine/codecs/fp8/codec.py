@@ -49,6 +49,7 @@ from quantlab_engine.codecs.fp8.quantizer import (
     compute_fp8_digests_in_ram,
     fp8_compute_device,
     is_fp8_quantizable_tensor,
+    normalize_ignore_patterns,
     quantize_fp8_to_dir,
     quantize_tensor_fp8_dynamic,
 )
@@ -163,6 +164,7 @@ class FP8Codec(QuantCodec):
             if force_digest
             else choose_handle_mode(s_cand, eval_ram, ctx.hardware, persistence)
         )
+        ignore_patterns = normalize_ignore_patterns(recipe.global_defaults.get("ignore"))
 
         if mode == "shm_buffer":
             shm_dir = shm_root_dir() / f"{ctx.job_id}_{ctx.candidate_id}_fp8"
@@ -172,7 +174,8 @@ class FP8Codec(QuantCodec):
                 ctx.source_dir,
                 shm_dir,
                 topo,
-                ignore_list=list(recipe.global_defaults.get("ignore", ())),
+                ignore_list=list(ignore_patterns),
+                ignore_patterns=ignore_patterns,
                 use_model_free_ptq=not bool(ctx.metadata.get("skip_model_free_ptq", False)),
                 transform=recipe.transform,
                 diag_hessian=assets.diag_hessian,
@@ -199,7 +202,8 @@ class FP8Codec(QuantCodec):
                 ctx.source_dir,
                 out_dir,
                 topo,
-                ignore_list=list(recipe.global_defaults.get("ignore", ())),
+                ignore_list=list(ignore_patterns),
+                ignore_patterns=ignore_patterns,
                 use_model_free_ptq=not bool(ctx.metadata.get("skip_model_free_ptq", False)),
                 transform=recipe.transform,
                 diag_hessian=assets.diag_hessian,
@@ -210,6 +214,7 @@ class FP8Codec(QuantCodec):
         digests = compute_fp8_digests_in_ram(
             ctx.source_dir,
             topo,
+            ignore_patterns=ignore_patterns,
             transform=recipe.transform,
             diag_hessian=assets.diag_hessian,
         )
@@ -245,6 +250,12 @@ class FP8Codec(QuantCodec):
         screen_passed = False
         screen_val = 0.0
         screen_details = ""
+        raw_recipe = getattr(candidate, "recipe", None) or ctx.metadata.get("recipe")
+        ignore_patterns = (
+            normalize_ignore_patterns(raw_recipe.global_defaults.get("ignore"))
+            if raw_recipe is not None
+            else ()
+        )
 
         if isinstance(candidate, (ShmBufferHandle, Path)):
             src_dir = candidate.shm_dir if isinstance(candidate, ShmBufferHandle) else candidate
@@ -270,7 +281,7 @@ class FP8Codec(QuantCodec):
                     base = wk[: -len(".weight")]
                     if f"{base}.weight_scale" not in all_headers:
                         missing_scales.append(f"{base}.weight_scale")
-                    if not is_fp8_quantizable_tensor(wk):
+                    if not is_fp8_quantizable_tensor(wk, ignore_patterns=ignore_patterns):
                         bad_ignored.append(wk)
 
                 cfg_path = src_dir / "config.json"
@@ -318,7 +329,7 @@ class FP8Codec(QuantCodec):
                 wk = f"{sk[: -len('.weight_scale')]}.weight"
                 if wk in digests:
                     paired += 1
-                if not is_fp8_quantizable_tensor(wk):
+                if not is_fp8_quantizable_tensor(wk, ignore_patterns=ignore_patterns):
                     bad_ignored += 1
             screen_val = float(paired)
             screen_passed = (
@@ -377,11 +388,19 @@ class FP8Codec(QuantCodec):
     ) -> Iterator[LayerWeightBatch]:
         import torch
 
+        raw_recipe = getattr(candidate, "recipe", None)
+        ignore_patterns = (
+            normalize_ignore_patterns(raw_recipe.global_defaults.get("ignore"))
+            if raw_recipe is not None
+            else ()
+        )
+
         if isinstance(candidate, (ShmBufferHandle, Path)):
             src_dir = candidate.shm_dir if isinstance(candidate, ShmBufferHandle) else candidate
             # Header-indexed 1-layer streaming: zero full-shard load_file() RAM accumulation (F-13)
             for gkey, raw_layer in iter_safetensors_dir_layers(src_dir, cast_fp32_to_bf16=False):
                 out_layer: dict[str, Any] = {}
+                act_fq: dict[str, str] = {}
                 for name, val in raw_layer.items():
                     if name.endswith((".weight_scale", ".weight_shape")):
                         continue
@@ -391,10 +410,16 @@ class FP8Codec(QuantCodec):
                         while sc.ndim < val.ndim:
                             sc = sc.unsqueeze(-1)
                         deq = (val.float() * sc).to(torch.bfloat16)
+                        if is_fp8_quantizable_tensor(name, ignore_patterns=ignore_patterns):
+                            act_fq[name[: -len(".weight")]] = "fp8_e4m3fn_dynamic_token"
                     else:
                         deq = val.to(torch.bfloat16) if val.is_floating_point() else val
                     out_layer[name] = deq
-                yield LayerWeightBatch(layer_name=gkey, tensors=out_layer)
+                yield LayerWeightBatch(
+                    layer_name=gkey,
+                    tensors=out_layer,
+                    activation_fake_quant=act_fq,
+                )
             return
 
         # DigestVerifiedRecipeHandle: stream directly from :ro source and verify exact digests
@@ -425,8 +450,9 @@ class FP8Codec(QuantCodec):
                 )
             out_layer = {}
             digests: dict[str, str] = {}
+            act_fq = {}
             for name, tensor in weights.items():
-                if is_fp8_quantizable_tensor(name):
+                if is_fp8_quantizable_tensor(name, ignore_patterns=ignore_patterns):
                     q, scale, dequant = quantize_tensor_fp8_dynamic(tensor, device=dev)
                     q_dig = tensor_sha256(q)
                     s_name = f"{name[:-len('.weight')]}.weight_scale"
@@ -436,10 +462,16 @@ class FP8Codec(QuantCodec):
                     out_layer[name] = dequant
                     digests[name] = q_dig
                     digests[s_name] = s_dig
+                    act_fq[name[: -len(".weight")]] = "fp8_e4m3fn_dynamic_token"
                 else:
                     digests[name] = tensor_sha256(tensor.cpu())
                     out_layer[name] = tensor.to(torch.bfloat16) if tensor.is_floating_point() else tensor
-            yield LayerWeightBatch(layer_name=gkey, tensors=out_layer, compressed_sha256=digests)
+            yield LayerWeightBatch(
+                layer_name=gkey,
+                tensors=out_layer,
+                compressed_sha256=digests,
+                activation_fake_quant=act_fq,
+            )
 
     def persist_artifact(
         self,
@@ -478,11 +510,13 @@ class FP8Codec(QuantCodec):
         # DigestVerifiedRecipeHandle: deterministic re-emission + hard SHA-256 assertion
         topo: ModelTopology = ctx.metadata["topology"]
         meta = _FP8_DIGEST_META_STORE.get(candidate.cached_quant_params_ref or "", {})
+        ignore_patterns = normalize_ignore_patterns(candidate.recipe.global_defaults.get("ignore"))
         digests = quantize_fp8_to_dir(
             ctx.source_dir,
             dest_dir,
             topo,
-            ignore_list=list(candidate.recipe.global_defaults.get("ignore", ())),
+            ignore_list=list(ignore_patterns),
+            ignore_patterns=ignore_patterns,
             use_model_free_ptq=False,  # Deterministic formula matching compute_fp8_digests_in_ram
             transform=candidate.recipe.transform,
             diag_hessian=meta.get("diag_hessian"),

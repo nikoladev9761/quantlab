@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +37,18 @@ def fp8_compute_device() -> Any:
     return torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
 
-def is_fp8_quantizable_tensor(name: str, ignore_patterns: tuple[str, ...] = ()) -> bool:
+def normalize_ignore_patterns(raw: str | Sequence[str] | None) -> tuple[str, ...]:
+    """Normalize ignore patterns from str/sequence/None, dropping empty entries."""
+    if raw is None:
+        return ()
+    items: Sequence[str] = (raw,) if isinstance(raw, str) else raw
+    cleaned = [pat for pat in (str(x).strip() for x in items) if pat]
+    return tuple(dict.fromkeys(cleaned))
+
+
+def is_fp8_quantizable_tensor(
+    name: str, ignore_patterns: str | Sequence[str] | None = None
+) -> bool:
     """Return True if tensor should be FP8_DYNAMIC quantized (explicit ignore list applied)."""
     if not name.endswith(".weight"):
         return False
@@ -44,7 +56,7 @@ def is_fp8_quantizable_tensor(name: str, ignore_patterns: tuple[str, ...] = ()) 
         return False
     if "layers." not in name and ".h." not in name:
         return False
-    for pat in FP8_IGNORE_SUBSTRINGS + ignore_patterns:
+    for pat in (*FP8_IGNORE_SUBSTRINGS, *normalize_ignore_patterns(ignore_patterns)):
         clean = pat.removeprefix("re:.*").removesuffix(".*")
         if clean and clean in name:
             return False
@@ -231,7 +243,8 @@ def quantize_fp8_to_dir(
     out_dir: Path,
     topo: ModelTopology,
     *,
-    ignore_list: list[str] | None = None,
+    ignore_list: str | Sequence[str] | None = None,
+    ignore_patterns: str | Sequence[str] | None = None,
     use_model_free_ptq: bool = True,
     transform: TransformSpec | None = None,
     diag_hessian: dict[str, Any] | None = None,
@@ -253,7 +266,15 @@ def quantize_fp8_to_dir(
         "re:.*multi_modal_projector.*",
         "re:.*mm_projector.*",
     ]
-    ignore = list(dict.fromkeys([*base_ignore, *(ignore_list or ())]))
+    effective_ignore = tuple(
+        dict.fromkeys(
+            (
+                *normalize_ignore_patterns(ignore_list),
+                *normalize_ignore_patterns(ignore_patterns),
+            )
+        )
+    )
+    ignore = list(dict.fromkeys([*base_ignore, *effective_ignore]))
     copied_digests = copy_model_non_weight_files(model_dir, out_dir)
 
     if use_model_free_ptq and (transform is None or transform.kind == "none"):
@@ -296,7 +317,7 @@ def quantize_fp8_to_dir(
             )
             untied_head = untied_head or did_untie
         for name, tensor in weights.items():
-            if is_fp8_quantizable_tensor(name):
+            if is_fp8_quantizable_tensor(name, ignore_patterns=effective_ignore):
                 q, scale, _ = quantize_tensor_fp8_dynamic(tensor, device=dev)
                 q_cpu = q.contiguous()
                 s_cpu = scale.contiguous()
@@ -334,6 +355,7 @@ def compute_fp8_digests_in_ram(
     model_dir: Path,
     topo: ModelTopology,
     *,
+    ignore_patterns: str | Sequence[str] | None = None,
     transform: TransformSpec | None = None,
     diag_hessian: dict[str, Any] | None = None,
 ) -> dict[str, str]:
@@ -341,6 +363,7 @@ def compute_fp8_digests_in_ram(
     import torch
 
     dev = fp8_compute_device()
+    normalized_ignore = normalize_ignore_patterns(ignore_patterns)
     digests: dict[str, str] = {}
     orig_embed_cache: dict[str, Any] = {}
     for gkey, raw_weights in iter_safetensors_layers(model_dir, topo, cast_fp32_to_bf16=True):
@@ -353,7 +376,7 @@ def compute_fp8_digests_in_ram(
                 gkey, raw_weights, topo=topo, transform=transform, orig_embed_cache=orig_embed_cache
             )
         for name, tensor in weights.items():
-            if is_fp8_quantizable_tensor(name):
+            if is_fp8_quantizable_tensor(name, ignore_patterns=normalized_ignore):
                 q, scale, _ = quantize_tensor_fp8_dynamic(tensor, device=dev)
                 digests[name] = tensor_sha256(q)
                 digests[f"{name[:-len('.weight')]}.weight_scale"] = tensor_sha256(scale)

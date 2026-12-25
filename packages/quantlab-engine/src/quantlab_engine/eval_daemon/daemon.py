@@ -6,6 +6,7 @@ import ctypes
 import gc
 import os
 import sys
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from quantlab_core.ports import EvalPort, QuantCodec, RawCandidateHandle
 
 from quantlab_engine.arch_adapters import (
     build_meta_model_from_config,
+    is_moe_router_tensor,
     is_vision_or_projector_tensor,
     pack_fused_moe_experts_for_state_dict,
     remap_checkpoint_keys_for_model,
@@ -40,6 +42,171 @@ from quantlab_engine.eval_daemon.prefix_hflm import PrefixHFLM, enforce_no_tf32
 from quantlab_engine.eval_daemon.shm_dataset import SingleTaskShmStage
 
 _UNSAFE_CODE_TASKS: frozenset[str] = frozenset({"mbpp", "humaneval", "mbpp_plus", "humaneval_plus"})
+
+_FP8_ACT_IGNORE_SUBSTRINGS: tuple[str, ...] = (
+    "lm_head",
+    "embed_tokens",
+    "norm",
+    "router",
+)
+
+
+def _is_fp8_activation_hook_eligible(module_name: str) -> bool:
+    """Return True if module_name is eligible for W8A8 FP8_DYNAMIC input-activation fake-quant."""
+    if not module_name:
+        return False
+    weight_name = f"{module_name}.weight"
+    if is_moe_router_tensor(weight_name) or is_vision_or_projector_tensor(weight_name):
+        return False
+    for pat in _FP8_ACT_IGNORE_SUBSTRINGS:
+        if pat in module_name:
+            return False
+    return True
+
+
+def _fake_quant_fp8_e4m3fn_numpy(arr: Any) -> Any:
+    """Per-token dynamic IEEE FP8 E4M3FN fake-quantization for NumPy arrays (3 mantissa bits, max 448)."""
+    import numpy as np
+
+    orig_dtype = arr.dtype
+    x = np.asarray(arr, dtype=np.float32)
+    if x.size == 0:
+        return arr
+    fp8_max = 448.0
+    amax = np.maximum(np.max(np.abs(x), axis=-1, keepdims=True), 1e-12)
+    scale = amax / fp8_max
+    scaled = np.clip(x / scale, -fp8_max, fp8_max)
+
+    # Round to float8_e4m3fn representable grid (1 sign, 4 exp bias=7, 3 mantissa; min normal 2^-6, min subnormal 2^-9)
+    abs_v = np.abs(scaled)
+    sign = np.sign(scaled)
+    subnormal_step = 2.0**-9  # 1/512
+    # Normal range: [2^-6, 448]
+    normal_mask = abs_v >= (2.0**-6)
+    out_abs = np.zeros_like(abs_v)
+    if np.any(~normal_mask):
+        out_abs[~normal_mask] = np.round(abs_v[~normal_mask] / subnormal_step) * subnormal_step
+    if np.any(normal_mask):
+        nv = abs_v[normal_mask]
+        exp = np.floor(np.log2(nv))
+        step = np.exp2(exp - 3.0)
+        q_nv = np.minimum(np.round(nv / step) * step, fp8_max)
+        out_abs[normal_mask] = q_nv
+
+    deq = (sign * out_abs * scale).astype(orig_dtype, copy=False)
+    return deq
+
+
+def fake_quant_activations_fp8_dynamic(x: Any) -> Any:
+    """Per-token dynamic symmetric float8_e4m3fn input-activation fake-quant (vLLM W8A8 FP8_DYNAMIC)."""
+    try:
+        import torch
+
+        if torch.is_tensor(x):
+            if not x.is_floating_point() or x.numel() == 0:
+                return x
+            orig_dtype = x.dtype
+            f8_dtype = torch.float8_e4m3fn
+            fp8_max = float(torch.finfo(f8_dtype).max)
+            x_f32 = x.float()
+            amax = x_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+            scale = amax / fp8_max
+            q = torch.clamp(x_f32 / scale, -fp8_max, fp8_max).to(f8_dtype)
+            return (q.float() * scale).to(dtype=orig_dtype)
+    except ImportError:
+        pass
+    import numpy as np
+
+    if isinstance(x, np.ndarray) and np.issubdtype(x.dtype, np.floating):
+        return _fake_quant_fp8_e4m3fn_numpy(x)
+    return x
+
+
+def attach_fp8_activation_fake_quant_hooks(
+    model: object,
+    quantized_module_names: Sequence[str] | set[str] | frozenset[str],
+) -> list[Any]:
+    """Attach per-token dynamic FP8_DYNAMIC input-activation fake-quant pre-hooks on quantized Linears (§3.4)."""
+    targets = {
+        name for name in quantized_module_names if _is_fp8_activation_hook_eligible(name)
+    }
+    if not targets:
+        return []
+
+    handles: list[Any] = []
+
+    def _fp8_act_pre_hook(_mod: Any, args: tuple[Any, ...]) -> tuple[Any, ...]:
+        if not args:
+            return args
+        fq_first = fake_quant_activations_fp8_dynamic(args[0])
+        if len(args) == 1:
+            return (fq_first,)
+        return (fq_first, *args[1:])
+
+    for mod_name, mod in model.named_modules():  # type: ignore[attr-defined]
+        if mod_name not in targets:
+            continue
+        if not hasattr(mod, "register_forward_pre_hook"):
+            continue
+        handles.append(mod.register_forward_pre_hook(_fp8_act_pre_hook))
+
+    def _cleanup_fp8_hooks() -> None:
+        for h in handles:
+            h.remove()
+        handles.clear()
+
+    model._quantlab_activation_fq_cleanup = _cleanup_fp8_hooks  # type: ignore[attr-defined]
+    return handles
+
+
+def count_open_fds(proc_fd_dir: Path | None = None) -> int | None:
+    """Count currently open file descriptors via /proc/self/fd on Linux (None if unavailable)."""
+    fd_dir = proc_fd_dir if proc_fd_dir is not None else Path("/proc/self/fd")
+    if not fd_dir.exists():
+        return None
+    try:
+        return len(os.listdir(fd_dir))
+    except OSError:
+        return None
+
+
+def assert_no_fd_leak(
+    before_fds: int | None,
+    after_fds: int | None,
+    *,
+    max_delta: int = 0,
+) -> None:
+    """Assert zero leaked open file descriptors between candidates (§5.2)."""
+    if before_fds is None or after_fds is None:
+        return
+    delta = after_fds - before_fds
+    if delta > max_delta:
+        raise GateIntegrityError(
+            f"Open file descriptor leak detected between candidates: "
+            f"before={before_fds}, after={after_fds} (+{delta})"
+        )
+
+
+def assert_clean_shm_cleanup(
+    shm_stage: SingleTaskShmStage,
+    *,
+    baseline_shm_bytes: int = 0,
+    check_total_shm: bool = True,
+) -> int:
+    """Evict task stage and assert zero leaked /dev/shm/quantlab bytes (§5.2, R-V2-6)."""
+    shm_stage.evict_all()
+    stage_left = shm_stage.stage_bytes
+    total_after = shm_stage.current_shm_bytes
+    if stage_left > 0:
+        raise GateIntegrityError(
+            f"Leaked /dev/shm/quantlab eval_tasks bytes after teardown: {stage_left} B"
+        )
+    if check_total_shm and total_after > baseline_shm_bytes:
+        raise GateIntegrityError(
+            f"Leaked /dev/shm/quantlab bytes between candidates: "
+            f"before={baseline_shm_bytes} B, after={total_after} B (+{total_after - baseline_shm_bytes} B)"
+        )
+    return total_after
 
 
 def assert_clean_module_hooks(model: object) -> None:
@@ -114,11 +281,16 @@ def _release_host_and_cuda_memory() -> None:
 
 
 def _release_hydrated_model(model: object | None) -> None:
-    """Detach offload hooks, clear pinned backing dicts, and return host + CUDA memory to OS."""
+    """Detach FP8 fake-quant & offload hooks, clear pinned backing dicts, and return host + CUDA memory."""
     if model is not None:
+        fq_cleanup = getattr(model, "_quantlab_activation_fq_cleanup", None)
+        if callable(fq_cleanup):
+            fq_cleanup()
         cleanup = getattr(model, "_quantlab_offload_cleanup", None)
         if callable(cleanup):
             cleanup()
+        if getattr(model, "_quantlab_hydrated", False) and hasattr(model, "named_modules"):
+            assert_clean_module_hooks(model)
     _release_host_and_cuda_memory()
 
 
@@ -379,9 +551,23 @@ def _hydrate_clean_model(
         model = build_meta_model_from_config(cfg, attn_implementation="eager")
 
     expected_keys = {k for k, _ in model.named_parameters()} | {k for k, _ in model.named_buffers()}
+    fp8_act_fq_modules: set[str] = set()
 
     for b_idx, batch in enumerate(weight_batches):
         tensors = batch.tensors if hasattr(batch, "tensors") else batch[1]
+        batch_act_fq = getattr(batch, "activation_fake_quant", None)
+        if isinstance(batch_act_fq, Mapping) and batch_act_fq:
+            remapped_fq = (
+                remap_checkpoint_keys_for_model(
+                    {f"{m}.weight": None for m in batch_act_fq},
+                    expected_keys,
+                )
+                if expected_keys
+                else {f"{m}.weight": None for m in batch_act_fq}
+            )
+            for wk in remapped_fq:
+                if wk.endswith(".weight"):
+                    fp8_act_fq_modules.add(wk[: -len(".weight")])
         _apply_layer_weights_into_meta_model(
             model,
             tensors,
@@ -454,7 +640,10 @@ def _hydrate_clean_model(
             raise GateIntegrityError(f"Parameter '{pname}' remained on meta device after streaming")
 
     model.eval()
+    model._quantlab_hydrated = True  # type: ignore[attr-defined]
     assert_clean_module_hooks(model)
+    if fp8_act_fq_modules:
+        attach_fp8_activation_fake_quant_hooks(model, fp8_act_fq_modules)
     if layer_device_map:
         _attach_device_placement_hooks(
             model,
@@ -463,6 +652,9 @@ def _hydrate_clean_model(
             head_device=head_device,
         )
     return model
+
+
+_DAEMON_INIT_LOCK = threading.Lock()
 
 
 class PersistentEvalDaemon(EvalPort):
@@ -483,9 +675,76 @@ class PersistentEvalDaemon(EvalPort):
         self.extra_cpu_offload_fraction = float(extra_cpu_offload_fraction)
         self.allow_unsafe_code_in_sandbox = allow_unsafe_code_in_sandbox
         self.shm_stage = SingleTaskShmStage()
+        self.last_shm_bytes: int = self.shm_stage.current_shm_bytes
+        self.last_fd_count: int | None = count_open_fds()
+        self._fd_baseline_warm: bool = False
+        self._eval_lock = threading.RLock()
+        self._bg_io_lock = threading.Lock()
+        self._bg_io_depth: int = 0
+        self._bg_io_epoch: int = 0
         set_oom_score_adj(1000)
         enforce_stage_vram_cap(hardware)
         enforce_no_tf32()
+
+    def _get_eval_lock(self) -> threading.RLock:
+        lock = getattr(self, "_eval_lock", None)
+        if lock is not None:
+            return lock
+        with _DAEMON_INIT_LOCK:
+            lock = getattr(self, "_eval_lock", None)
+            if lock is None:
+                lock = threading.RLock()
+                self._eval_lock = lock
+            return lock
+
+    def begin_background_io(self) -> None:
+        """Signal that a concurrent gpu_tokens=0 CPU/publish stage is doing process-wide file/shm I/O."""
+        lock = getattr(self, "_bg_io_lock", None)
+        if lock is None:
+            with _DAEMON_INIT_LOCK:
+                lock = getattr(self, "_bg_io_lock", None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._bg_io_lock = lock
+        with lock:
+            self._bg_io_depth = int(getattr(self, "_bg_io_depth", 0)) + 1
+            self._bg_io_epoch = int(getattr(self, "_bg_io_epoch", 0)) + 1
+
+    def end_background_io(self) -> None:
+        """Signal completion of a concurrent gpu_tokens=0 CPU/publish stage."""
+        lock = getattr(self, "_bg_io_lock", None)
+        if lock is None:
+            return
+        with lock:
+            self._bg_io_depth = max(0, int(getattr(self, "_bg_io_depth", 0)) - 1)
+            self._bg_io_epoch = int(getattr(self, "_bg_io_epoch", 0)) + 1
+
+    def _snapshot_bg_io(self) -> tuple[int, int]:
+        lock = getattr(self, "_bg_io_lock", None)
+        if lock is None:
+            return 0, 0
+        with lock:
+            return int(getattr(self, "_bg_io_depth", 0)), int(getattr(self, "_bg_io_epoch", 0))
+
+    def audit_between_candidates(
+        self,
+        *,
+        before_fds: int | None = None,
+        before_shm_bytes: int = 0,
+        proc_fd_dir: Path | None = None,
+        check_total_shm: bool = True,
+    ) -> dict[str, int | None]:
+        """Run /dev/shm/quantlab cleanup and /proc/self/fd open-FD leak audits between candidates (§5.2)."""
+        after_shm = assert_clean_shm_cleanup(
+            self.shm_stage,
+            baseline_shm_bytes=before_shm_bytes,
+            check_total_shm=check_total_shm,
+        )
+        after_fds = count_open_fds(proc_fd_dir)
+        self.last_shm_bytes = after_shm
+        self.last_fd_count = after_fds
+        assert_no_fd_leak(before_fds, after_fds)
+        return {"shm_bytes": after_shm, "open_fds": after_fds}
 
     def _can_run_unsafe_code(self, task_name: str) -> bool:
         if task_name not in _UNSAFE_CODE_TASKS:
@@ -609,37 +868,61 @@ class PersistentEvalDaemon(EvalPort):
     ) -> dict[str, list[PerItemOutcome]]:
         import torch
 
-        model_dir = Path(model_source)
-        dev_str, eval_dtype, layer_dmap, head_dev = self._plan_placement(topo)
-        weight_stream = iter_safetensors_layers(model_dir, topo, cast_fp32_to_bf16=True)
-        model = _hydrate_clean_model(
-            model_dir,
-            topo,
-            device=dev_str,
-            dtype_str=eval_dtype,
-            weight_batches=weight_stream,
-            layer_device_map=layer_dmap,
-            head_device=head_dev,
-        )
-        try:
-            out = self._run_lm_eval_on_model(
-                model,
+        with self._get_eval_lock():
+            bg_depth_before, bg_epoch_before = self._snapshot_bg_io()
+            before_fds = count_open_fds()
+            before_shm = self.shm_stage.current_shm_bytes
+            model_dir = Path(model_source)
+            dev_str, eval_dtype, layer_dmap, head_dev = self._plan_placement(topo)
+            weight_stream = iter_safetensors_layers(model_dir, topo, cast_fp32_to_bf16=True)
+            model = _hydrate_clean_model(
                 model_dir,
-                tasks,
-                limit=limit,
-                target_device=dev_str if torch.cuda.is_available() else "cpu",
+                topo,
+                device=dev_str,
+                dtype_str=eval_dtype,
+                weight_batches=weight_stream,
+                layer_device_map=layer_dmap,
+                head_device=head_dev,
             )
-            if doc_ids_by_task:
-                for tname, allowed_ids in doc_ids_by_task.items():
-                    if tname in out:
-                        out[tname] = [it for it in out[tname] if it.doc_id in allowed_ids]
-            return out
-        finally:
-            m_ref = model
-            del model
-            _release_hydrated_model(m_ref)
-            del m_ref
-            _release_host_and_cuda_memory()
+            succeeded = False
+            try:
+                out = self._run_lm_eval_on_model(
+                    model,
+                    model_dir,
+                    tasks,
+                    limit=limit,
+                    target_device=dev_str if torch.cuda.is_available() else "cpu",
+                )
+                if doc_ids_by_task:
+                    for tname, allowed_ids in doc_ids_by_task.items():
+                        if tname in out:
+                            out[tname] = [it for it in out[tname] if it.doc_id in allowed_ids]
+                succeeded = True
+                return out
+            finally:
+                self.shm_stage.evict_all()
+                m_ref = model
+                del model
+                _release_hydrated_model(m_ref)
+                del m_ref
+                _release_host_and_cuda_memory()
+                if succeeded:
+                    bg_depth_after, bg_epoch_after = self._snapshot_bg_io()
+                    bg_overlapped = (
+                        bg_depth_before > 0
+                        or bg_depth_after > 0
+                        or bg_epoch_before != bg_epoch_after
+                    )
+                    # Establish warm process-wide FD baseline on first cold evaluate_baseline() so
+                    # one-time CUDA/tokenizers/Arrow runtime FD initialization never false-triggers;
+                    # enforce strict 0-FD-leak audit between all subsequent candidates (§5.2).
+                    is_warm = bool(getattr(self, "_fd_baseline_warm", False))
+                    self.audit_between_candidates(
+                        before_fds=(before_fds if (is_warm and not bg_overlapped) else None),
+                        before_shm_bytes=before_shm,
+                        check_total_shm=not bg_overlapped,
+                    )
+                    self._fd_baseline_warm = True
 
     def evaluate_candidate(
         self,
@@ -655,123 +938,146 @@ class PersistentEvalDaemon(EvalPort):
     ) -> tuple[dict[str, list[PerItemOutcome]], str | None]:
         import torch
 
-        model_dir = Path(topo.source_path)
-        dev_str, eval_dtype, layer_dmap, head_dev = self._plan_placement(topo)
-        weight_stream = codec.stream_reference_weights(candidate, topo)
-        model = _hydrate_clean_model(
-            model_dir,
-            topo,
-            device=dev_str,
-            dtype_str=eval_dtype,
-            weight_batches=weight_stream,
-            layer_device_map=layer_dmap,
-            head_device=head_dev,
-        )
-        eff_dev = dev_str if torch.cuda.is_available() else "cpu"
-        aborted_after: str | None = None
-        collected: dict[str, list[PerItemOutcome]] = {}
-        try:
-            # Cumulative stratified round-robin blocks (15%/35%/65%/100%) when baseline items cover full split
-            use_cumulative_blocks = (
-                futility_callback is not None
-                and limit is None
-                and bool(tasks)
-                and all(len(baseline_by_task.get(t, ())) >= 20 for t in tasks)
+        with self._get_eval_lock():
+            bg_depth_before, bg_epoch_before = self._snapshot_bg_io()
+            before_fds = count_open_fds()
+            before_shm = self.shm_stage.current_shm_bytes
+            model_dir = Path(topo.source_path)
+            dev_str, eval_dtype, layer_dmap, head_dev = self._plan_placement(topo)
+            weight_stream = codec.stream_reference_weights(candidate, topo)
+            model = _hydrate_clean_model(
+                model_dir,
+                topo,
+                device=dev_str,
+                dtype_str=eval_dtype,
+                weight_batches=weight_stream,
+                layer_device_map=layer_dmap,
+                head_device=head_dev,
             )
-            if use_cumulative_blocks:
-                assert futility_callback is not None
-                # Partition each task into 4 strictly disjoint incremental doc_id blocks
-                # (15% -> +20% -> +30% -> +35% = 100% max) keyed by leaf lm_eval task name
-                # so passing candidates run 1x total and Block-1 futile rungs abort at 15%.
-                block_samples: list[dict[str, dict[str, list[int]]]] = [{}, {}, {}, {}]
-                block_keys: list[dict[str, set[tuple[str, int]]]] = [{}, {}, {}, {}]
-                for t in tasks:
-                    b_list = baseline_by_task[t]
-                    part = partition_task_outcomes(b_list, task_id=t)
-                    for b_idx in range(4):
-                        indices = list(part.scoring_indices_by_block[b_idx])
-                        if b_idx == 3:
-                            indices.extend(part.qual_indices)
-                        subtask_ids: dict[str, set[int]] = {}
-                        allowed_keys: set[tuple[str, int]] = set()
-                        for idx in indices:
-                            item = b_list[idx]
-                            if (
-                                doc_ids_by_task
-                                and t in doc_ids_by_task
-                                and item.doc_id not in doc_ids_by_task[t]
-                            ):
-                                continue
-                            leaf_task = (
-                                item.stratum
-                                if (item.stratum and item.stratum != "default")
-                                else t
-                            )
-                            subtask_ids.setdefault(leaf_task, set()).add(int(item.doc_id))
-                            allowed_keys.add((item.stratum, int(item.doc_id)))
-                        block_samples[b_idx][t] = {
-                            lt: sorted(ids) for lt, ids in sorted(subtask_ids.items()) if ids
-                        }
-                        block_keys[b_idx][t] = allowed_keys
-
-                for b_idx in range(4):
-                    for task_name in tasks:
-                        task_samples = block_samples[b_idx].get(task_name)
-                        if not task_samples:
-                            continue
-                        part_out = self._run_lm_eval_on_model(
-                            model,
-                            model_dir,
-                            [task_name],
-                            limit=None,
-                            samples_by_task=task_samples,
-                            target_device=eff_dev,
-                        )
-                        allowed_keys = block_keys[b_idx][task_name]
-                        for k, v in part_out.items():
-                            filtered = [
-                                it for it in v if (it.stratum, int(it.doc_id)) in allowed_keys
-                            ]
-                            existing_ids = {
-                                (it.stratum, int(it.doc_id), it.prompt_sha256_64)
-                                for it in collected.get(k, ())
+            eff_dev = dev_str if torch.cuda.is_available() else "cpu"
+            aborted_after: str | None = None
+            collected: dict[str, list[PerItemOutcome]] = {}
+            succeeded = False
+            try:
+                # Cumulative stratified round-robin blocks (15%/35%/65%/100%) when baseline items cover full split
+                use_cumulative_blocks = (
+                    futility_callback is not None
+                    and limit is None
+                    and bool(tasks)
+                    and all(len(baseline_by_task.get(t, ())) >= 20 for t in tasks)
+                )
+                if use_cumulative_blocks:
+                    assert futility_callback is not None
+                    # Partition each task into 4 strictly disjoint incremental doc_id blocks
+                    # (15% -> +20% -> +30% -> +35% = 100% max) keyed by leaf lm_eval task name
+                    # so passing candidates run 1x total and Block-1 futile rungs abort at 15%.
+                    block_samples: list[dict[str, dict[str, list[int]]]] = [{}, {}, {}, {}]
+                    block_keys: list[dict[str, set[tuple[str, int]]]] = [{}, {}, {}, {}]
+                    for t in tasks:
+                        b_list = baseline_by_task[t]
+                        part = partition_task_outcomes(b_list, task_id=t)
+                        for b_idx in range(4):
+                            indices = list(part.scoring_indices_by_block[b_idx])
+                            if b_idx == 3:
+                                indices.extend(part.qual_indices)
+                            subtask_ids: dict[str, set[int]] = {}
+                            allowed_keys: set[tuple[str, int]] = set()
+                            for idx in indices:
+                                item = b_list[idx]
+                                if (
+                                    doc_ids_by_task
+                                    and t in doc_ids_by_task
+                                    and item.doc_id not in doc_ids_by_task[t]
+                                ):
+                                    continue
+                                leaf_task = (
+                                    item.stratum
+                                    if (item.stratum and item.stratum != "default")
+                                    else t
+                                )
+                                subtask_ids.setdefault(leaf_task, set()).add(int(item.doc_id))
+                                allowed_keys.add((item.stratum, int(item.doc_id)))
+                            block_samples[b_idx][t] = {
+                                lt: sorted(ids) for lt, ids in sorted(subtask_ids.items()) if ids
                             }
-                            fresh = [
-                                it
-                                for it in filtered
-                                if (it.stratum, int(it.doc_id), it.prompt_sha256_64)
-                                not in existing_ids
-                            ]
-                            collected.setdefault(k, []).extend(fresh)
-                    if b_idx < 3 and futility_callback(b_idx, f"block_{b_idx}", collected):
-                        aborted_after = f"block_{b_idx}"
-                        break
-            else:
-                # Evaluate sequentially task-by-task using identical SingleTaskShmStage
-                for t_idx, task_name in enumerate(tasks):
-                    part_out = self._run_lm_eval_on_model(
-                        model, model_dir, [task_name], limit=limit, target_device=eff_dev
-                    )
-                    for k, v in part_out.items():
-                        if doc_ids_by_task and k in doc_ids_by_task:
-                            v = [it for it in v if it.doc_id in doc_ids_by_task[k]]
-                        collected.setdefault(k, []).extend(v)
+                            block_keys[b_idx][t] = allowed_keys
 
-                    if futility_callback is not None:
-                        should_abort = futility_callback(t_idx, task_name, collected)
-                        if should_abort:
-                            aborted_after = task_name
+                    for b_idx in range(4):
+                        for task_name in tasks:
+                            task_samples = block_samples[b_idx].get(task_name)
+                            if not task_samples:
+                                continue
+                            part_out = self._run_lm_eval_on_model(
+                                model,
+                                model_dir,
+                                [task_name],
+                                limit=None,
+                                samples_by_task=task_samples,
+                                target_device=eff_dev,
+                            )
+                            allowed_keys = block_keys[b_idx][task_name]
+                            for k, v in part_out.items():
+                                filtered = [
+                                    it for it in v if (it.stratum, int(it.doc_id)) in allowed_keys
+                                ]
+                                existing_ids = {
+                                    (it.stratum, int(it.doc_id), it.prompt_sha256_64)
+                                    for it in collected.get(k, ())
+                                }
+                                fresh = [
+                                    it
+                                    for it in filtered
+                                    if (it.stratum, int(it.doc_id), it.prompt_sha256_64)
+                                    not in existing_ids
+                                ]
+                                collected.setdefault(k, []).extend(fresh)
+                        if b_idx < 3 and futility_callback(b_idx, f"block_{b_idx}", collected):
+                            aborted_after = f"block_{b_idx}"
                             break
-            for items in collected.values():
-                items.sort(key=lambda it: (it.stratum, it.doc_id, it.prompt_sha256_64))
-            return collected, aborted_after
-        finally:
-            self.shm_stage.evict_all()
-            m_ref = model
-            del model
-            _release_hydrated_model(m_ref)
-            del m_ref
-            _release_host_and_cuda_memory()
+                else:
+                    # Evaluate sequentially task-by-task using identical SingleTaskShmStage
+                    for t_idx, task_name in enumerate(tasks):
+                        part_out = self._run_lm_eval_on_model(
+                            model, model_dir, [task_name], limit=limit, target_device=eff_dev
+                        )
+                        for k, v in part_out.items():
+                            if doc_ids_by_task and k in doc_ids_by_task:
+                                v = [it for it in v if it.doc_id in doc_ids_by_task[k]]
+                            collected.setdefault(k, []).extend(v)
+
+                        if futility_callback is not None:
+                            should_abort = futility_callback(t_idx, task_name, collected)
+                            if should_abort:
+                                aborted_after = task_name
+                                break
+                for items in collected.values():
+                    items.sort(key=lambda it: (it.stratum, it.doc_id, it.prompt_sha256_64))
+                succeeded = True
+                return collected, aborted_after
+            finally:
+                self.shm_stage.evict_all()
+                m_ref = model
+                del model
+                _release_hydrated_model(m_ref)
+                del m_ref
+                _release_host_and_cuda_memory()
+                if succeeded:
+                    bg_depth_after, bg_epoch_after = self._snapshot_bg_io()
+                    bg_overlapped = (
+                        bg_depth_before > 0
+                        or bg_depth_after > 0
+                        or bg_epoch_before != bg_epoch_after
+                    )
+                    # Establish warm process-wide FD baseline on first cold evaluate_baseline() so
+                    # one-time CUDA/tokenizers/Arrow runtime FD initialization never false-triggers;
+                    # enforce strict 0-FD-leak audit between all subsequent candidates (§5.2).
+                    is_warm = bool(getattr(self, "_fd_baseline_warm", False))
+                    self.audit_between_candidates(
+                        before_fds=(before_fds if (is_warm and not bg_overlapped) else None),
+                        before_shm_bytes=before_shm,
+                        check_total_shm=not bg_overlapped,
+                    )
+                    self._fd_baseline_warm = True
 
     def evaluate_artifact_dir(
         self,
@@ -787,48 +1093,71 @@ class PersistentEvalDaemon(EvalPort):
         """Evaluate an already-persisted artifact directory via REPRODUCE/eval-candidate path."""
         import torch
 
-        dev_str, eval_dtype, layer_dmap, head_dev = self._plan_placement(topo)
-        weight_stream = codec.stream_reference_weights(artifact_dir, topo)
-        model = _hydrate_clean_model(
-            model_dir,
-            topo,
-            device=dev_str,
-            dtype_str=eval_dtype,
-            weight_batches=weight_stream,
-            layer_device_map=layer_dmap,
-            head_device=head_dev,
-        )
-        eff_dev = dev_str if torch.cuda.is_available() else "cpu"
-        samples_by_task = (
-            {
-                t: sorted(int(d) for d in doc_ids_by_task[t])
-                for t in tasks
-                if doc_ids_by_task and t in doc_ids_by_task and doc_ids_by_task[t]
-            }
-            if doc_ids_by_task
-            else None
-        )
-        try:
-            res = self._run_lm_eval_on_model(
-                model,
+        with self._get_eval_lock():
+            bg_depth_before, bg_epoch_before = self._snapshot_bg_io()
+            before_fds = count_open_fds()
+            before_shm = self.shm_stage.current_shm_bytes
+            dev_str, eval_dtype, layer_dmap, head_dev = self._plan_placement(topo)
+            weight_stream = codec.stream_reference_weights(artifact_dir, topo)
+            model = _hydrate_clean_model(
                 model_dir,
-                tasks,
-                limit=None if samples_by_task else limit,
-                samples_by_task=samples_by_task or None,
-                target_device=eff_dev,
+                topo,
+                device=dev_str,
+                dtype_str=eval_dtype,
+                weight_batches=weight_stream,
+                layer_device_map=layer_dmap,
+                head_device=head_dev,
             )
-            if doc_ids_by_task:
-                for k, v in list(res.items()):
-                    if k in doc_ids_by_task:
-                        res[k] = [it for it in v if it.doc_id in doc_ids_by_task[k]]
-            return res
-        finally:
-            self.shm_stage.evict_all()
-            m_ref = model
-            del model
-            _release_hydrated_model(m_ref)
-            del m_ref
-            _release_host_and_cuda_memory()
+            eff_dev = dev_str if torch.cuda.is_available() else "cpu"
+            samples_by_task = (
+                {
+                    t: sorted(int(d) for d in doc_ids_by_task[t])
+                    for t in tasks
+                    if doc_ids_by_task and t in doc_ids_by_task and doc_ids_by_task[t]
+                }
+                if doc_ids_by_task
+                else None
+            )
+            succeeded = False
+            try:
+                res = self._run_lm_eval_on_model(
+                    model,
+                    model_dir,
+                    tasks,
+                    limit=None if samples_by_task else limit,
+                    samples_by_task=samples_by_task or None,
+                    target_device=eff_dev,
+                )
+                if doc_ids_by_task:
+                    for k, v in list(res.items()):
+                        if k in doc_ids_by_task:
+                            res[k] = [it for it in v if it.doc_id in doc_ids_by_task[k]]
+                succeeded = True
+                return res
+            finally:
+                self.shm_stage.evict_all()
+                m_ref = model
+                del model
+                _release_hydrated_model(m_ref)
+                del m_ref
+                _release_host_and_cuda_memory()
+                if succeeded:
+                    bg_depth_after, bg_epoch_after = self._snapshot_bg_io()
+                    bg_overlapped = (
+                        bg_depth_before > 0
+                        or bg_depth_after > 0
+                        or bg_epoch_before != bg_epoch_after
+                    )
+                    # Establish warm process-wide FD baseline on first cold evaluate_baseline() so
+                    # one-time CUDA/tokenizers/Arrow runtime FD initialization never false-triggers;
+                    # enforce strict 0-FD-leak audit between all subsequent candidates (§5.2).
+                    is_warm = bool(getattr(self, "_fd_baseline_warm", False))
+                    self.audit_between_candidates(
+                        before_fds=(before_fds if (is_warm and not bg_overlapped) else None),
+                        before_shm_bytes=before_shm,
+                        check_total_shm=not bg_overlapped,
+                    )
+                    self._fd_baseline_warm = True
 
     def score_items_for_exam(
         self,
