@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Literal
@@ -50,7 +51,12 @@ class TensorQuantOption:
     vllm_group_family: str | None = None  # Forces coupled QKV / Gate-Up modules to share a compatible layout
 
     def validate(self, *, test_mode: bool = False) -> None:
-        """Enforce the hard >= 4.0-bit precision floor in all non-test runs."""
+        """Enforce finite positive precision and hard >= 4.0-bit floor in all non-test runs."""
+        if not math.isfinite(self.bits_per_weight) or self.bits_per_weight <= 0.0:
+            raise ValueError(
+                f"Invalid non-finite or non-positive bits_per_weight for {self.option_id}: "
+                f"{self.bits_per_weight}"
+            )
         if self.bits_per_weight < MIN_PRODUCTION_BITS_PER_WEIGHT and not test_mode:
             raise ValueError(
                 f"Precision floor violated: {self.option_id} "

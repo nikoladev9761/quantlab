@@ -177,11 +177,13 @@ def _fold_gguf_layer_with_parity(
     xform: Any,
     spec: TransformSpec,
     verify_parity: bool = True,
+    sample_activations: np.ndarray | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Fold one decoder layer in float32, assert < 1e-3 logit parity (§3.2), and restore dtypes."""
     import torch
 
     from quantlab_engine.transforms import (
+        build_calib_sample_activations,
         resolve_hadamard_block_size,
         verify_transform_logit_parity,
     )
@@ -193,9 +195,12 @@ def _fold_gguf_layer_with_parity(
     folded_f32, updated_hess = xform.fold_layer(layer_idx, orig_f32, dict(diag_hessian), spec)
 
     if verify_parity:
-        rng = np.random.default_rng(20261124 + layer_idx)
         dim = max(1, int(topo.arch.hidden_size))
-        sample_in = (rng.standard_normal((2, dim)) * 0.25).astype(np.float32)
+        sample_in = (
+            sample_activations
+            if sample_activations is not None
+            else build_calib_sample_activations(None, None, hidden_size=dim, layer_idx=layer_idx)
+        )
         rot_bs: int | None = None
         if spec.kind == "hadamard_rotate" and bool(spec.params.get("rotate_residual", True)):
             rot_bs = resolve_hadamard_block_size(dim, int(spec.params.get("block_size", 64)))
@@ -237,23 +242,34 @@ def _fold_gguf_endpoints_streaming(
     ):
         return weights, False
 
-    from quantlab_engine.transforms import fold_residual_endpoints
+    from quantlab_engine.transforms import fold_residual_endpoints, resolve_endpoint_keys
 
     block_size = int(spec.params.get("block_size", 64))
     out = dict(weights)
 
     if gkey == "embed" and out:
-        emb_k = "model.embed_tokens.weight" if "model.embed_tokens.weight" in out else next(iter(out))
+        emb_k, _, _ = resolve_endpoint_keys(out)
+        emb_k = emb_k or next(iter(out))
         emb_w = out[emb_k]
         if topo.arch.tie_word_embeddings:
             orig_embed_cache["weight"] = emb_w.clone() if hasattr(emb_w, "clone") else emb_w
+            orig_embed_cache["embed_key"] = emb_k
         emb_rot, _, _ = fold_residual_endpoints(emb_w, emb_w[:1], None, block_size=block_size)
         out[emb_k] = emb_rot
         return out, False
 
     if gkey == "tail" and out:
-        lm_w = out.get("lm_head.weight")
-        norm_w = out.get("model.norm.weight")
+        _, norm_k, lm_k = resolve_endpoint_keys(out)
+        lm_w = out.get(lm_k) if lm_k is not None else None
+        norm_w = out.get(norm_k) if norm_k is not None else None
+        saved_emb_k = str(orig_embed_cache.get("embed_key", ""))
+        default_lm_k = (
+            "language_model.lm_head.weight"
+            if saved_emb_k.startswith("language_model.")
+            else "lm_head.weight"
+        )
+        out_lm_k = lm_k or default_lm_k
+        out_norm_k = norm_k or "model.norm.weight"
         untie = lm_w is None and topo.arch.tie_word_embeddings
         if untie:
             orig_emb = orig_embed_cache.pop("weight", None)
@@ -263,18 +279,18 @@ def _fold_gguf_endpoints_streaming(
                 orig_emb, None, norm_w, block_size=block_size, untie_from_embed=True
             )
             if lm_rot is not None:
-                out["lm_head.weight"] = lm_rot
+                out[out_lm_k] = lm_rot
             if norm_rot is not None:
-                out["model.norm.weight"] = norm_rot
+                out[out_norm_k] = norm_rot
             return out, True
         if lm_w is not None:
             _, lm_rot, norm_rot = fold_residual_endpoints(
                 lm_w[:1], lm_w, norm_w, block_size=block_size, untie_from_embed=False
             )
             if lm_rot is not None:
-                out["lm_head.weight"] = lm_rot
+                out[out_lm_k] = lm_rot
             if norm_rot is not None:
-                out["model.norm.weight"] = norm_rot
+                out[out_norm_k] = norm_rot
         return out, False
 
     return weights, False
@@ -298,7 +314,12 @@ def _apply_transform_to_temp_model_dir(
         copy_model_non_weight_files,
         os_replace_with_retry,
     )
-    from quantlab_engine.transforms import fold_residual_endpoints, get_transform_pass
+    from quantlab_engine.transforms import (
+        build_calib_sample_activations,
+        fold_residual_endpoints,
+        get_transform_pass,
+        resolve_endpoint_keys,
+    )
 
     assert recipe.transform is not None
     spec = recipe.transform
@@ -317,9 +338,23 @@ def _apply_transform_to_temp_model_dir(
     tail_cache: dict[str, Any] = {}
     untied_head = False
     rescaled_hess: dict[str, Any] = dict(assets.diag_hessian)
+    calib_sample_acts: np.ndarray | None = None
 
     for gkey, weights in iter_safetensors_layers(source_dir, topo, cast_fp32_to_bf16=True):
-        if gkey.startswith("layer."):
+        if gkey == "embed":
+            emb_k, _, _ = resolve_endpoint_keys(weights)
+            if emb_k is not None and assets.calib_token_ids:
+                calib_sample_acts = build_calib_sample_activations(
+                    weights[emb_k],
+                    assets.calib_token_ids,
+                    hidden_size=max(1, int(topo.arch.hidden_size)),
+                )
+            if rotate_residual:
+                embed_cache.update(weights)
+            else:
+                for k, v in weights.items():
+                    writer.add_tensor(k, v)
+        elif gkey.startswith("layer."):
             layer_idx = int(gkey.split(".", 1)[1])
             folded, layer_hess = _fold_gguf_layer_with_parity(
                 layer_idx,
@@ -329,12 +364,11 @@ def _apply_transform_to_temp_model_dir(
                 xform=xform,
                 spec=spec,
                 verify_parity=verify_parity,
+                sample_activations=calib_sample_acts,
             )
             rescaled_hess.update(layer_hess)
             for k, v in folded.items():
                 writer.add_tensor(k, v)
-        elif rotate_residual and gkey == "embed":
-            embed_cache.update(weights)
         elif rotate_residual and gkey == "tail":
             tail_cache.update(weights)
         else:
@@ -342,11 +376,19 @@ def _apply_transform_to_temp_model_dir(
                 writer.add_tensor(k, v)
 
     if rotate_residual and (embed_cache or tail_cache):
-        emb_k = "model.embed_tokens.weight" if "model.embed_tokens.weight" in embed_cache else next(iter(embed_cache))
-        emb_w = embed_cache.get(emb_k)
-        lm_w = tail_cache.get("lm_head.weight")
-        norm_w = tail_cache.get("model.norm.weight")
-        if emb_w is not None:
+        emb_k, _, _ = resolve_endpoint_keys(embed_cache)
+        emb_k = emb_k or (next(iter(embed_cache)) if embed_cache else None)
+        _, norm_k, lm_k = resolve_endpoint_keys(tail_cache)
+        emb_w = embed_cache.get(emb_k) if emb_k is not None else None
+        lm_w = tail_cache.get(lm_k) if lm_k is not None else None
+        norm_w = tail_cache.get(norm_k) if norm_k is not None else None
+        out_lm_k = lm_k or (
+            "language_model.lm_head.weight"
+            if (emb_k or "").startswith("language_model.")
+            else "lm_head.weight"
+        )
+        out_norm_k = norm_k or "model.norm.weight"
+        if emb_w is not None and emb_k is not None:
             untie = lm_w is None and topo.arch.tie_word_embeddings
             emb_rot, lm_rot, norm_rot = fold_residual_endpoints(
                 emb_w,
@@ -357,11 +399,11 @@ def _apply_transform_to_temp_model_dir(
             )
             embed_cache[emb_k] = emb_rot
             if lm_rot is not None:
-                tail_cache["lm_head.weight"] = lm_rot
+                tail_cache[out_lm_k] = lm_rot
                 if untie:
                     untied_head = True
             if norm_rot is not None:
-                tail_cache["model.norm.weight"] = norm_rot
+                tail_cache[out_norm_k] = norm_rot
         for k, v in embed_cache.items():
             writer.add_tensor(k, v)
         for k, v in tail_cache.items():
@@ -386,9 +428,12 @@ def _compute_gguf_digests_in_ram(
     diag_hessian: Mapping[str, Any],
     *,
     ftype: str,
+    calib_token_ids: Sequence[Sequence[int]] | None = None,
 ) -> tuple[dict[str, str], dict[str, str], int, dict[str, Any]]:
     """Quantize 1 layer at a time via libggml in RAM (0 B in /dev/shm, 0 B on disk)."""
     import torch
+
+    from quantlab_engine.transforms import build_calib_sample_activations, resolve_endpoint_keys
 
     bridge = load_libggml()
     needs_permute = topo.arch.arch_family in ("llama", "mistral", "mixtral")
@@ -407,8 +452,17 @@ def _compute_gguf_digests_in_ram(
     rescaled_hess: dict[str, Any] = dict(diag_hessian)
     orig_embed_cache: dict[str, Any] = {}
     untied_head = False
+    calib_sample_acts: np.ndarray | None = None
 
     for gkey, raw_weights in iter_safetensors_layers(source_dir, topo, cast_fp32_to_bf16=False):
+        if gkey == "embed" and calib_token_ids:
+            emb_k, _, _ = resolve_endpoint_keys(raw_weights)
+            if emb_k is not None:
+                calib_sample_acts = build_calib_sample_activations(
+                    raw_weights[emb_k],
+                    calib_token_ids,
+                    hidden_size=max(1, int(topo.arch.hidden_size)),
+                )
         if xform is not None and spec is not None and gkey.startswith("layer."):
             lid = int(gkey.split(".", 1)[1])
             weights, layer_hess = _fold_gguf_layer_with_parity(
@@ -419,6 +473,7 @@ def _compute_gguf_digests_in_ram(
                 xform=xform,
                 spec=spec,
                 verify_parity=True,
+                sample_activations=calib_sample_acts,
             )
             rescaled_hess.update(layer_hess)
         else:
@@ -638,6 +693,7 @@ class GGUFCodec(QuantCodec):
                 recipe,
                 assets.diag_hessian,
                 ftype=ftype,
+                calib_token_ids=assets.calib_token_ids,
             )
             ref_id = f"gguf:{ctx.job_id}:{ctx.candidate_id}"
             _GGUF_DIGEST_META_STORE[ref_id] = {

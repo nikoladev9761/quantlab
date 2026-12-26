@@ -8,12 +8,14 @@ import importlib.metadata
 import io
 import json
 import os
+import posixpath
 import shlex
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -159,17 +161,108 @@ def _detect_lgpl_component_metadata() -> dict[str, Any]:
         except importlib.metadata.PackageNotFoundError:
             continue
     pyside_ver = versions.get("PySide6", "6.8.0")
+    qt_ver = pyside_ver
+    try:
+        from PySide6 import QtCore  # type: ignore[import-not-found]
+
+        detected_qt = str(QtCore.qVersion()).strip()
+        if detected_qt:
+            qt_ver = detected_qt
+    except (ImportError, AttributeError, RuntimeError):
+        qt_ver = pyside_ver
+
+    qt_parts = qt_ver.split(".")
+    qt_minor = f"{qt_parts[0]}.{qt_parts[1]}" if len(qt_parts) >= 2 else "6.8"
+    pyside_urls = [
+        (
+            f"https://download.qt.io/official_releases/QtForPython/pyside6/"
+            f"PySide6-{pyside_ver}-src/pyside-setup-everywhere-src-{pyside_ver}.tar.xz"
+        ),
+        (
+            f"https://download.qt.io/archive/QtForPython/pyside6/"
+            f"PySide6-{pyside_ver}-src/pyside-setup-everywhere-src-{pyside_ver}.tar.xz"
+        ),
+    ]
+    qt_urls = [
+        (
+            f"https://download.qt.io/official_releases/qt/{qt_minor}/{qt_ver}/submodules/"
+            f"qtbase-everywhere-src-{qt_ver}.tar.xz"
+        ),
+        (
+            f"https://download.qt.io/archive/qt/{qt_minor}/{qt_ver}/submodules/"
+            f"qtbase-everywhere-src-{qt_ver}.tar.xz"
+        ),
+    ]
     return {
         "license": "LGPL-3.0-only",
         "linking_mode": "dynamic (--onedir)",
         "installed_packages": versions,
-        "upstream_source_archive_url": (
-            f"https://download.qt.io/official_releases/QtForPython/pyside6/"
-            f"PySide6-{pyside_ver}-src/pyside-setup-everywhere-src-{pyside_ver}.tar.xz"
-        ),
+        "qt6_version": qt_ver,
+        "upstream_source_archive_url": pyside_urls[0],
+        "upstream_pyside_source_archive_urls": pyside_urls,
+        "upstream_qt_source_archive_url": qt_urls[0],
+        "upstream_qt_source_archive_urls": qt_urls,
         "upstream_git_tag": f"v{pyside_ver}",
         "upstream_git_repo": "https://code.qt.io/pyside/pyside-setup.git",
+        "upstream_qt_git_repo": "https://code.qt.io/qt/qtbase.git",
     }
+
+
+_ALLOWED_LGPL_HOSTS: frozenset[str] = frozenset({"download.qt.io"})
+
+
+def _download_first_available(urls: list[str], dest_dir: Path, *, timeout_s: float = 120.0) -> Path:
+    last_exc: Exception | None = None
+    for url in urls:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme != "https" or (parsed.hostname or "").lower() not in _ALLOWED_LGPL_HOSTS:
+            raise ValueError(f"Refusing to fetch LGPL source from untrusted URL: {url!r}")
+        fname = posixpath.basename(parsed.path)
+        if not fname or fname in (".", "..") or "/" in fname or "\\" in fname:
+            raise ValueError(f"Unsafe LGPL archive filename in URL: {url!r}")
+        dl_dest = dest_dir / fname
+        try:
+            with urllib.request.urlopen(url, timeout=timeout_s) as resp, dl_dest.open("wb") as fh:
+                shutil.copyfileobj(resp, fh, length=1024 * 1024)
+            return dl_dest
+        except Exception as exc:  # noqa: BLE001 - try archive mirror URL on 404/network fallback
+            last_exc = exc
+            dl_dest.unlink(missing_ok=True)
+    assert last_exc is not None
+    raise last_exc
+
+
+def _authenticode_sign_file(target: Path, *, sign_cmd: str | None = None) -> None:
+    """Sign a Windows PE binary/installer using explicit argv (no shlex corruption or secret echo)."""
+    if not target.is_file():
+        return
+    signtool = os.environ.get("QUANTLAB_SIGNTOOL_PATH", "").strip()
+    pfx_path = os.environ.get("QUANTLAB_SIGN_PFX_PATH", "").strip()
+    pfx_pass = os.environ.get("QUANTLAB_SIGN_PFX_PASSWORD", "")
+    if signtool and pfx_path and pfx_pass:
+        subprocess.run(
+            [
+                signtool,
+                "sign",
+                "/fd",
+                "SHA256",
+                "/tr",
+                "http://timestamp.digicert.com",
+                "/td",
+                "SHA256",
+                "/f",
+                pfx_path,
+                "/p",
+                pfx_pass,
+                str(target),
+            ],
+            check=True,
+        )
+        return
+    eff_sign = (sign_cmd or os.environ.get("QUANTLAB_WINDOWS_SIGN_CMD", "")).strip()
+    if eff_sign:
+        cmd_parts = [*shlex.split(eff_sign, posix=(os.name != "nt")), str(target)]
+        subprocess.run(cmd_parts, check=True)
 
 
 def build_release_bundle(
@@ -182,6 +275,7 @@ def build_release_bundle(
     compile_binary: bool = False,
     pubkeys_json: Path | None = None,
     pyside_source_archive: Path | None = None,
+    qt_source_archive: Path | None = None,
     fetch_lgpl_sources: bool = False,
     sign_cmd: str | None = None,
     build_installer: bool = False,
@@ -267,7 +361,6 @@ def build_release_bundle(
                 "LGPL-3.0 check failed: Qt6Core shared library not found dynamically in --onedir bundle"
             )
 
-        eff_sign = sign_cmd or os.environ.get("QUANTLAB_WINDOWS_SIGN_CMD", "").strip()
         exe_file = onedir_path / ("quantlab-client.exe" if os.name == "nt" else "quantlab-client")
         if run_self_test and exe_file.is_file():
             st_env = dict(os.environ)
@@ -285,9 +378,7 @@ def build_release_bundle(
                 st_payload = _parse_self_test_payload(st_out, st_proc.stdout, st_proc.stderr)
             if not (st_payload.get("ok") is True and st_payload.get("frozen") is True):
                 raise RuntimeError(f"Frozen binary --self-test failed: {st_payload}")
-        if eff_sign and exe_file.is_file():
-            cmd_parts = [*shlex.split(eff_sign), str(exe_file)]
-            subprocess.run(cmd_parts, check=True)
+        _authenticode_sign_file(exe_file, sign_cmd=sign_cmd)
     elif stage_client_files:
         app_dir = onedir_path / "quantlab_client"
         app_dir.mkdir(parents=True, exist_ok=True)
@@ -330,19 +421,24 @@ def build_release_bundle(
         try:
             if os.name == "nt":
                 iscc = shutil.which("iscc")
-                if iscc:
-                    subprocess.run(
-                        [
-                            iscc,
-                            f"/DMyAppVersion={norm_version}",
-                            f"/O{output_dir}",
-                            str(REPO_ROOT / "packaging" / "windows" / "quantlab.iss"),
-                        ],
-                        check=True,
+                if not iscc:
+                    raise RuntimeError(
+                        "Inno Setup compiler (iscc) not found in PATH while --build-installer was requested"
                     )
-                    cand_inst = output_dir / f"quantlab-setup-{norm_version}.exe"
-                    if cand_inst.is_file():
-                        installer_path = cand_inst
+                subprocess.run(
+                    [
+                        iscc,
+                        f"/DMyAppVersion={norm_version}",
+                        f"/O{output_dir}",
+                        str(REPO_ROOT / "packaging" / "windows" / "quantlab.iss"),
+                    ],
+                    check=True,
+                )
+                cand_inst = output_dir / f"quantlab-setup-{norm_version}.exe"
+                if not cand_inst.is_file():
+                    raise RuntimeError(f"Expected Inno Setup installer missing at {cand_inst}")
+                _authenticode_sign_file(cand_inst, sign_cmd=sign_cmd)
+                installer_path = cand_inst
             else:
                 subprocess.run(
                     ["bash", str(REPO_ROOT / "packaging" / "linux" / "build_tarball.sh"), norm_version],
@@ -369,18 +465,20 @@ def build_release_bundle(
                 zf.write(fp, arcname=arcname)
 
     lgpl_meta = _detect_lgpl_component_metadata()
-    downloaded_src: Path | None = None
-    if fetch_lgpl_sources and pyside_source_archive is None:
-        src_url = str(lgpl_meta["upstream_source_archive_url"])
-        dl_dest = output_dir / Path(src_url).name
-        urllib.request.urlretrieve(src_url, dl_dest)
-        downloaded_src = dl_dest
-        pyside_source_archive = dl_dest
-
     lgpl_tar_name = f"lgpl-qt-pyside6-sources-{norm_version}.tar.gz"
     lgpl_tar_path = output_dir / lgpl_tar_name
     prefix = f"lgpl-qt-pyside6-sources-{norm_version}"
-    try:
+    with tempfile.TemporaryDirectory(prefix="quantlab-lgpl-src-", dir=str(output_dir)) as lgpl_tmp_str:
+        lgpl_tmp = Path(lgpl_tmp_str)
+        if fetch_lgpl_sources and pyside_source_archive is None:
+            pyside_source_archive = _download_first_available(
+                list(lgpl_meta["upstream_pyside_source_archive_urls"]), lgpl_tmp
+            )
+        if fetch_lgpl_sources and qt_source_archive is None:
+            qt_source_archive = _download_first_available(
+                list(lgpl_meta["upstream_qt_source_archive_urls"]), lgpl_tmp
+            )
+
         with tarfile.open(lgpl_tar_path, "w:gz") as tf:
             notice_bytes = LGPL3_QT_NOTICE_TEXT.encode("utf-8")
             ti = tarfile.TarInfo(name=f"{prefix}/README_LGPL3.txt")
@@ -402,14 +500,12 @@ def build_release_bundle(
             ti3.size = len(meta_bytes)
             tf.addfile(ti3, io.BytesIO(meta_bytes))
 
-            if pyside_source_archive is not None and pyside_source_archive.is_file():
-                tf.add(
-                    pyside_source_archive,
-                    arcname=f"{prefix}/sources/{pyside_source_archive.name}",
-                )
-    finally:
-        if downloaded_src is not None:
-            downloaded_src.unlink(missing_ok=True)
+            for src_arc in (pyside_source_archive, qt_source_archive):
+                if src_arc is not None and src_arc.is_file():
+                    tf.add(
+                        src_arc,
+                        arcname=f"{prefix}/sources/{src_arc.name}",
+                    )
 
     asset_bytes = asset_path.stat().st_size
     asset_sha256 = _sha256_file(asset_path)
@@ -473,6 +569,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--compile-binary", action="store_true", default=False)
     parser.add_argument("--pubkeys-json", type=Path, default=None)
     parser.add_argument("--pyside-source-archive", type=Path, default=None)
+    parser.add_argument("--qt-source-archive", type=Path, default=None)
     parser.add_argument("--fetch-lgpl-sources", action="store_true", default=False)
     parser.add_argument("--sign-cmd", default=None)
     parser.add_argument("--build-installer", action="store_true", default=False)
@@ -488,6 +585,7 @@ def main(argv: list[str] | None = None) -> int:
         compile_binary=args.compile_binary,
         pubkeys_json=args.pubkeys_json,
         pyside_source_archive=args.pyside_source_archive,
+        qt_source_archive=args.qt_source_archive,
         fetch_lgpl_sources=args.fetch_lgpl_sources,
         sign_cmd=args.sign_cmd,
         build_installer=args.build_installer,

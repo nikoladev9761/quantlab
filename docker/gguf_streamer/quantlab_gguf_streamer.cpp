@@ -18,8 +18,10 @@
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <list>
 #include <string>
+#include <sys/stat.h>
 #include <unordered_map>
 #include <vector>
 #include <unistd.h>
@@ -27,6 +29,7 @@
 namespace {
 
 constexpr size_t kChunkReadBytes = 64ull * 1024 * 1024;
+constexpr size_t kChunkWriteBytes = 64ull * 1024 * 1024;
 constexpr size_t kMaxOpenFds = 4;
 
 struct FtypeOption {
@@ -257,9 +260,116 @@ static void pread_exact_dontneed(int fd, size_t offset, size_t size, uint8_t * d
     }
 }
 
+class OutputCacheEvictor {
+public:
+    explicit OutputCacheEvictor(std::string output_path) : output_path_(std::move(output_path)) {}
+
+    ~OutputCacheEvictor() {
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+    }
+
+    // Periodically initiate async writeback on completed 64 MiB chunks and evict the prior
+    // flushed chunk so page cache stays bounded without stalling the reader thread (§4.2).
+    void poll_and_evict_chunks() {
+        if (output_path_.empty()) {
+            return;
+        }
+        if (fd_ < 0) {
+            fd_ = ::open(output_path_.c_str(), O_RDONLY);
+            if (fd_ < 0) {
+                return;
+            }
+        }
+        struct stat st{};
+        if (::fstat(fd_, &st) != 0 || st.st_size <= 0) {
+            return;
+        }
+        const size_t file_size = static_cast<size_t>(st.st_size);
+        while (file_size >= next_writeback_offset_ + kChunkWriteBytes) {
+            if (has_pending_evict_) {
+                wait_and_evict_range(pending_evict_offset_, pending_evict_len_);
+                has_pending_evict_ = false;
+            }
+            start_writeback_range(next_writeback_offset_, kChunkWriteBytes);
+            pending_evict_offset_ = next_writeback_offset_;
+            pending_evict_len_ = kChunkWriteBytes;
+            has_pending_evict_ = true;
+            next_writeback_offset_ += kChunkWriteBytes;
+        }
+    }
+
+    void flush_and_evict_remaining() {
+        if (output_path_.empty()) {
+            return;
+        }
+        if (fd_ < 0) {
+            fd_ = ::open(output_path_.c_str(), O_RDONLY);
+            if (fd_ < 0) {
+                return;
+            }
+        }
+        if (has_pending_evict_) {
+            wait_and_evict_range(pending_evict_offset_, pending_evict_len_);
+            has_pending_evict_ = false;
+        }
+        struct stat st{};
+        if (::fstat(fd_, &st) != 0 || st.st_size <= 0) {
+            return;
+        }
+        const size_t file_size = static_cast<size_t>(st.st_size);
+        while (next_writeback_offset_ < file_size) {
+            const size_t chunk = std::min(kChunkWriteBytes, file_size - next_writeback_offset_);
+            start_writeback_range(next_writeback_offset_, chunk);
+            wait_and_evict_range(next_writeback_offset_, chunk);
+            next_writeback_offset_ += chunk;
+        }
+    }
+
+private:
+    void start_writeback_range(size_t offset, size_t len) const {
+        if (fd_ < 0 || len == 0) {
+            return;
+        }
+#ifdef __linux__
+        ::sync_file_range(
+            fd_,
+            static_cast<off_t>(offset),
+            static_cast<off_t>(len),
+            SYNC_FILE_RANGE_WRITE
+        );
+#endif
+    }
+
+    void wait_and_evict_range(size_t offset, size_t len) const {
+        if (fd_ < 0 || len == 0) {
+            return;
+        }
+#ifdef __linux__
+        ::sync_file_range(
+            fd_,
+            static_cast<off_t>(offset),
+            static_cast<off_t>(len),
+            SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER
+        );
+#endif
+        ::posix_fadvise(fd_, static_cast<off_t>(offset), static_cast<off_t>(len), POSIX_FADV_DONTNEED);
+    }
+
+    std::string output_path_;
+    int fd_ = -1;
+    size_t next_writeback_offset_ = 0;
+    size_t pending_evict_offset_ = 0;
+    size_t pending_evict_len_ = 0;
+    bool has_pending_evict_ = false;
+};
+
 class StreamReader {
 public:
-    explicit StreamReader(const std::string & manifest_path) {
+    explicit StreamReader(const std::string & manifest_path, const std::string & output_path = "")
+        : out_evictor_(output_path) {
         std::ifstream f(manifest_path);
         if (!f) {
             throw std::runtime_error("Failed to open manifest: " + manifest_path);
@@ -288,6 +398,7 @@ public:
     }
 
     bool read_range(const char * tensor_name, size_t offs, size_t size, void * dst_buf) {
+        out_evictor_.poll_and_evict_chunks();
         auto it = sources_.find(tensor_name);
         if (it == sources_.end()) {
             std::fprintf(stderr, "quantlab-gguf-streamer: tensor '%s' missing from manifest\n", tensor_name);
@@ -297,7 +408,7 @@ public:
         uint8_t * dst = static_cast<uint8_t *>(dst_buf);
 
         if (ts.kind == "inline_b64") {
-            if (offs + size > ts.inline_bytes.size()) {
+            if (offs > ts.inline_bytes.size() || size > ts.inline_bytes.size() - offs) {
                 std::fprintf(stderr, "quantlab-gguf-streamer: inline bounds exceeded for '%s'\n", tensor_name);
                 return false;
             }
@@ -311,6 +422,12 @@ public:
 
         if (ts.transform == "none") {
             if (ts.src_dtype == ts.dst_dtype) {
+                if (offs > ts.byte_length || size > ts.byte_length - offs) {
+                    throw std::runtime_error("Safetensors read out of bounds for " + std::string(tensor_name));
+                }
+                if (ts.data_offset > static_cast<size_t>(std::numeric_limits<off_t>::max()) - offs - size) {
+                    throw std::runtime_error("File offset overflow for " + std::string(tensor_name));
+                }
                 pread_exact_dontneed(fd, ts.data_offset + offs, size, dst);
                 return true;
             }
@@ -319,10 +436,22 @@ public:
             }
             const size_t start_elem = offs / dst_elem;
             const size_t n_elems = size / dst_elem;
-            if (scratch_.size() < n_elems * src_elem) {
-                scratch_.resize(n_elems * src_elem);
+            const size_t total_src_elems = ts.byte_length / src_elem;
+            if (start_elem > total_src_elems || n_elems > total_src_elems - start_elem) {
+                throw std::runtime_error("Converted tensor read out of bounds for " + std::string(tensor_name));
             }
-            pread_exact_dontneed(fd, ts.data_offset + start_elem * src_elem, n_elems * src_elem, scratch_.data());
+            if (n_elems > std::numeric_limits<size_t>::max() / src_elem) {
+                throw std::runtime_error("Converted tensor size overflow for " + std::string(tensor_name));
+            }
+            const size_t src_offs = start_elem * src_elem;
+            const size_t src_bytes = n_elems * src_elem;
+            if (ts.data_offset > static_cast<size_t>(std::numeric_limits<off_t>::max()) - src_offs - src_bytes) {
+                throw std::runtime_error("Converted file offset overflow for " + std::string(tensor_name));
+            }
+            if (scratch_.size() < src_bytes) {
+                scratch_.resize(src_bytes);
+            }
+            pread_exact_dontneed(fd, ts.data_offset + src_offs, src_bytes, scratch_.data());
             convert_dtype_buffer(ts.src_dtype, ts.dst_dtype, scratch_.data(), dst, n_elems);
             return true;
         }
@@ -332,11 +461,23 @@ public:
                 throw std::runtime_error("Invalid rope_qk metadata for " + std::string(tensor_name));
             }
             const int64_t total_rows = ts.shape[0];
+            if (total_rows <= 0 || total_rows % ts.n_head != 0) {
+                throw std::runtime_error("Invalid rope_qk row/head geometry for " + std::string(tensor_name));
+            }
             int64_t cols = 1;
             for (size_t d = 1; d < ts.shape.size(); ++d) {
+                if (ts.shape[d] <= 0 || cols > std::numeric_limits<int64_t>::max() / ts.shape[d]) {
+                    throw std::runtime_error("Invalid rope_qk shape dim for " + std::string(tensor_name));
+                }
                 cols *= ts.shape[d];
             }
             const int64_t d_head = total_rows / ts.n_head;
+            if (d_head <= 0 || d_head % 2 != 0) {
+                throw std::runtime_error("Invalid rope_qk d_head (must be positive even) for " + std::string(tensor_name));
+            }
+            if (static_cast<size_t>(cols) > std::numeric_limits<size_t>::max() / std::max(src_elem, dst_elem)) {
+                throw std::runtime_error("rope_qk row byte overflow for " + std::string(tensor_name));
+            }
             const size_t src_row_bytes = static_cast<size_t>(cols) * src_elem;
             const size_t dst_row_bytes = static_cast<size_t>(cols) * dst_elem;
             if (offs % dst_row_bytes != 0 || size % dst_row_bytes != 0) {
@@ -344,6 +485,12 @@ public:
             }
             const int64_t start_row = static_cast<int64_t>(offs / dst_row_bytes);
             const int64_t nrows = static_cast<int64_t>(size / dst_row_bytes);
+            if (start_row < 0 || nrows < 0 || start_row > total_rows || nrows > total_rows - start_row) {
+                throw std::runtime_error("rope_qk read out of row bounds for " + std::string(tensor_name));
+            }
+            if (static_cast<size_t>(d_head) > std::numeric_limits<size_t>::max() / src_row_bytes) {
+                throw std::runtime_error("rope_qk head byte overflow for " + std::string(tensor_name));
+            }
             const size_t head_src_bytes = static_cast<size_t>(d_head) * src_row_bytes;
             if (scratch_.size() < head_src_bytes) {
                 scratch_.resize(head_src_bytes);
@@ -357,9 +504,13 @@ public:
                 const int64_t q = rem % 2;
                 const int64_t local_in_r = q * (d_head / 2) + p;
                 if (h != cur_cached_head) {
+                    const size_t head_off = static_cast<size_t>(h) * head_src_bytes;
+                    if (head_off > ts.byte_length || head_src_bytes > ts.byte_length - head_off) {
+                        throw std::runtime_error("rope_qk head offset out of bounds for " + std::string(tensor_name));
+                    }
                     pread_exact_dontneed(
                         fd,
-                        ts.data_offset + static_cast<size_t>(h) * head_src_bytes,
+                        ts.data_offset + head_off,
                         head_src_bytes,
                         scratch_.data()
                     );
@@ -375,10 +526,15 @@ public:
         throw std::runtime_error("Unsupported transform '" + ts.transform + "' for " + std::string(tensor_name));
     }
 
+    void finalize_output_eviction() {
+        out_evictor_.flush_and_evict_remaining();
+    }
+
 private:
     std::unordered_map<std::string, TensorSource> sources_;
     FdCache fds_;
     std::vector<uint8_t> scratch_;
+    OutputCacheEvictor out_evictor_;
 };
 
 static bool stream_read_cb(
@@ -473,8 +629,14 @@ int main(int argc, char ** argv) {
                 tt_overrides.emplace_back(std::move(name), gt);
             } else if (arg == "--threads") {
                 threads = std::stoi(need_val("--threads"));
+                if (threads < 0) {
+                    throw std::runtime_error("--threads must be non-negative");
+                }
             } else if (arg == "--max-buffer-size") {
                 max_buf_mib = std::stoull(need_val("--max-buffer-size"));
+                if (max_buf_mib > 65536ull) {
+                    throw std::runtime_error("--max-buffer-size exceeds 65536 MiB cap");
+                }
             } else if (arg == "--allow-sub4-test-only") {
                 allow_sub4_test_only = true;
             } else {
@@ -659,7 +821,7 @@ int main(int argc, char ** argv) {
     }
 
     try {
-        StreamReader reader(manifest_path);
+        StreamReader reader(manifest_path, output_path);
         llama_backend_init();
         uint32_t rc = llama_model_quantize_stream(
             header_path.c_str(),
@@ -672,11 +834,7 @@ int main(int argc, char ** argv) {
         if (rc != 0) {
             return static_cast<int>(rc);
         }
-        int out_fd = ::open(output_path.c_str(), O_RDONLY);
-        if (out_fd >= 0) {
-            ::posix_fadvise(out_fd, 0, 0, POSIX_FADV_DONTNEED);
-            ::close(out_fd);
-        }
+        reader.finalize_output_eviction();
     } catch (const std::exception & e) {
         std::fprintf(stderr, "quantlab-gguf-streamer: fatal: %s\n", e.what());
         return 1;

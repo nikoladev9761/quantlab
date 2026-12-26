@@ -133,6 +133,62 @@ def delete_api_key() -> None:
         keyring.delete_password(KEYRING_SERVICE, KEYRING_USER)
 
 
+def verify_license_entitlement_offline(
+    entitlement: object,
+    *,
+    pubkey_hex: str,
+    now_s: float | None = None,
+) -> tuple[bool, str]:
+    """Verify Ed25519 license entitlement returned by POST /v1/keys/verify (§7.2, §8)."""
+    import hashlib
+    import time
+
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    if not isinstance(entitlement, dict):
+        return False, "Missing or malformed license entitlement"
+    if str(entitlement.get("alg", "")) != "Ed25519":
+        return False, f"Unsupported entitlement algorithm: {entitlement.get('alg')!r}"
+    payload = entitlement.get("payload")
+    if not isinstance(payload, dict):
+        return False, "Missing license entitlement payload"
+    sig_hex = str(entitlement.get("sig", "")).strip()
+    claimed_kid = str(entitlement.get("key_id", "")).strip()
+    if not sig_hex or not claimed_kid:
+        return False, "Missing license entitlement signature or key_id"
+    try:
+        pub_bytes = bytes.fromhex(pubkey_hex.strip())
+        pub = Ed25519PublicKey.from_public_bytes(pub_bytes)
+        expected_kid = f"ql-license-{hashlib.sha256(pub_bytes).hexdigest()[:12]}"
+        if claimed_kid != expected_kid:
+            return False, f"Entitlement key_id mismatch: {claimed_kid!r} != {expected_kid!r}"
+        raw_iat = payload["issued_at"]
+        raw_exp = payload["expires_at"]
+        if isinstance(raw_iat, bool) or isinstance(raw_exp, bool):
+            return False, "Malformed boolean timestamp in license entitlement"
+        iat = int(raw_iat)
+        exp = int(raw_exp)
+        canonical_obj = {
+            "domain": "quantlab-license-v1",
+            "signing_key_id": claimed_kid,
+            "key_id": str(payload["key_id"]),
+            "tier": str(payload["tier"]),
+            "issued_at": iat,
+            "expires_at": exp,
+        }
+        msg = json.dumps(canonical_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        pub.verify(bytes.fromhex(sig_hex), msg)
+        if exp < iat:
+            return False, "Malformed license entitlement: expires_at < issued_at"
+        eff_now = time.time() if now_s is None else float(now_s)
+        if eff_now > float(exp):
+            return False, "License entitlement expired"
+        return True, "Verified"
+    except (KeyError, TypeError, ValueError, InvalidSignature) as exc:
+        return False, f"License entitlement verification failed: {exc}"
+
+
 def verify_key_soft(
     api_base_url: str,
     api_key: str,
@@ -158,6 +214,18 @@ def verify_key_soft(
         )
         if resp.status_code == 200:
             data = resp.json()
+            trusted_license_pub = get_trusted_pubkey_hex("license")
+            if trusted_license_pub and "entitlement" in data:
+                ent_ok, ent_reason = verify_license_entitlement_offline(
+                    data.get("entitlement"),
+                    pubkey_hex=trusted_license_pub,
+                )
+                if not ent_ok:
+                    return KeyVerifyResult(
+                        valid=False,
+                        status_code=401,
+                        detail=f"Untrusted license entitlement: {ent_reason}",
+                    )
             return KeyVerifyResult(
                 valid=True,
                 status_code=200,

@@ -155,9 +155,10 @@ def test_hadamard_rotate_transform_rmsnorm_only_orthogonal_and_parity() -> None:
     )
     assert delta < 1e-3
 
-    # Trace conservation of rotated diagonal Hessian: sum(h') == sum(g^2 * h)
+    # Trace conservation of rotated diagonal Hessian: absorbing g into W' = W diag(g) Q^T
+    # rescales linear input by 1/g, so sum(h') == sum(h / g^2) (§3.2).
     g = tensors["model.layers.0.input_layernorm.weight"]
-    h_eff_sum = float(np.sum((g * g) * hess["model.layers.0.self_attn.q_proj.weight"]))
+    h_eff_sum = float(np.sum(hess["model.layers.0.self_attn.q_proj.weight"] / np.maximum(g * g, 1e-12)))
     h_rot_sum = float(np.sum(folded_h["model.layers.0.self_attn.q_proj.weight"]))
     assert abs(h_rot_sum - h_eff_sum) < 1e-3
 

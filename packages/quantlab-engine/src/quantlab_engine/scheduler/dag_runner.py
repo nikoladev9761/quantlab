@@ -493,6 +493,8 @@ class PipelineRunner:
         profiler = UnifiedModelProfiler(
             self.scratch_root / "profiler_cache", data_dir=self.scratch_root
         )
+        raw_llama_tok = job.extra.get("llama_tokenizer_gguf")
+        llama_tok_path = Path(str(raw_llama_tok)) if raw_llama_tok else None
         assets = profiler.profile(
             model_dir,
             topo,
@@ -500,6 +502,7 @@ class PipelineRunner:
             data_dir=self.scratch_root,
             calib_texts=job.extra.get("calib_texts"),
             calib_id_override=job.extra.get("calib_id"),
+            llama_tokenizer_gguf=llama_tok_path,
             test_mode=job.test_mode,
         )
         prof_actual = max(0.05, time.monotonic() - t_prof)

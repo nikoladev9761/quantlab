@@ -17,7 +17,42 @@ from quantlab_core.ir.recipe import PersistenceProfile
 from quantlab_core.ir.topology import HardwareProfile, ModelTopology
 
 CHUNK_64_MIB = 64 * 1024 * 1024
+MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
 _POSIX_FADV_DONTNEED = getattr(os, "POSIX_FADV_DONTNEED", 4)
+
+
+def _fdatasync_best_effort(fd: int) -> None:
+    """Flush dirty kernel pages before POSIX_FADV_DONTNEED on Linux write streams."""
+    fdatasync = getattr(os, "fdatasync", None)
+    if fdatasync is None:
+        return
+    with suppress(OSError):
+        fdatasync(fd)
+
+
+def _write_all_safe(f_out: Any, data: bytes | memoryview) -> None:
+    """Write data to an unbuffered binary stream safely, falling back to 4 MiB slices on ENOMEM."""
+    mv = memoryview(data)
+    written = 0
+    while written < len(mv):
+        chunk = mv[written:]
+        try:
+            n = f_out.write(chunk)
+            if not n:
+                raise OSError("Short write (0 bytes written)")
+            written += int(n)
+        except OSError as exc:
+            if exc.errno != errno.ENOMEM:
+                raise
+            sub = 4 * 1024 * 1024
+            sub_slice = chunk[:sub]
+            sub_done = 0
+            while sub_done < len(sub_slice):
+                sn = f_out.write(sub_slice[sub_done:])
+                if not sn:
+                    raise OSError("Short write during ENOMEM fallback") from exc
+                sub_done += int(sn)
+            written += sub_done
 
 
 def posix_fadvise_dontneed(fd: int, offset: int, length: int) -> None:
@@ -65,7 +100,7 @@ def stream_copy_dontneed(
     hasher = hashlib.sha256()
     total = 0
     eff_chunk = max(1024 * 1024, int(chunk_bytes))
-    with src.open("rb") as f_in, dst.open("wb") as f_out:
+    with src.open("rb") as f_in, dst.open("wb", buffering=0) as f_out:
         in_fd = f_in.fileno()
         out_fd = f_out.fileno()
         in_off = 0
@@ -74,27 +109,16 @@ def stream_copy_dontneed(
             buf = f_in.read(eff_chunk)
             if not buf:
                 break
-            try:
-                f_out.write(buf)
-            except OSError as exc:
-                if exc.errno != errno.ENOMEM:
-                    raise
-                # WSL2 9P / DrvFS can return ENOMEM on large single write() calls under memory
-                # pressure; flush in bounded 4 MiB sub-slices without failing the publish stage.
-                sub = 4 * 1024 * 1024
-                view = memoryview(buf)
-                for off in range(0, len(view), sub):
-                    f_out.write(view[off : off + sub])
-                eff_chunk = min(eff_chunk, sub)
+            _write_all_safe(f_out, buf)
             hasher.update(buf)
             n = len(buf)
             total += n
             posix_fadvise_dontneed(in_fd, in_off, n)
+            _fdatasync_best_effort(out_fd)
             posix_fadvise_dontneed(out_fd, out_off, n)
             in_off += n
             out_off += n
         if fsync_dst:
-            f_out.flush()
             os.fsync(out_fd)
     return total, hasher.hexdigest()
 
@@ -199,6 +223,86 @@ def choose_handle_mode(
     return "digest_verified_recipe"
 
 
+def read_exact_chunked_dontneed(
+    fh: Any,
+    abs_off: int,
+    nbytes: int,
+    *,
+    chunk_bytes: int = CHUNK_64_MIB,
+) -> bytearray:
+    """Read nbytes starting at abs_off in <=64 MiB chunks with per-chunk POSIX_FADV_DONTNEED (§4.2)."""
+    buf = bytearray(nbytes)
+    if nbytes <= 0:
+        return buf
+    fd = fh.fileno()
+    eff_chunk = max(1, int(chunk_bytes))
+    fh.seek(abs_off)
+    mv = memoryview(buf)
+    done = 0
+    while done < nbytes:
+        step = min(eff_chunk, nbytes - done)
+        sub_done = 0
+        while sub_done < step:
+            got = fh.readinto(mv[done + sub_done : done + step])
+            if not got:
+                raise EOFError(
+                    f"Unexpected EOF reading safetensors at offset {abs_off + done + sub_done} "
+                    f"(expected {nbytes} bytes, got {done + sub_done})"
+                )
+            sub_done += int(got)
+        posix_fadvise_dontneed(fd, abs_off + done, step)
+        done += step
+    return buf
+
+
+_TORCH_TO_SAFETENSORS_DTYPE: dict[str, str] = {
+    "bfloat16": "BF16",
+    "float16": "F16",
+    "float32": "F32",
+    "float64": "F64",
+    "int8": "I8",
+    "uint8": "U8",
+    "int16": "I16",
+    "int32": "I32",
+    "int64": "I64",
+    "bool": "BOOL",
+    "float8_e4m3fn": "F8_E4M3",
+    "float8_e5m2": "F8_E5M2",
+}
+
+
+def _tensor_to_safetensors_meta_and_view(tensor: Any) -> tuple[str, list[int], memoryview]:
+    """Return (safetensors_dtype, shape, contiguous uint8 memoryview) for a torch or numpy tensor."""
+    import numpy as np
+
+    if hasattr(tensor, "detach"):
+        import torch
+
+        t = tensor.detach().cpu().contiguous()
+        dt_key = str(t.dtype).removeprefix("torch.")
+        st_dtype = _TORCH_TO_SAFETENSORS_DTYPE.get(dt_key)
+        if st_dtype is None:
+            raise TypeError(f"Unsupported torch dtype for safetensors streaming: {t.dtype}")
+        shape = [int(d) for d in t.shape]
+        nbytes = int(t.numel() * t.element_size())
+        if nbytes == 0:
+            return st_dtype, shape, memoryview(b"")
+        try:
+            u8_arr = t.reshape(-1).view(torch.uint8).numpy()
+            if u8_arr.nbytes == nbytes:
+                return st_dtype, shape, memoryview(np.ascontiguousarray(u8_arr)).cast("B")
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            pass
+        return st_dtype, shape, memoryview(np.ascontiguousarray(t.numpy())).cast("B")
+
+    arr = np.ascontiguousarray(tensor)
+    st_dtype = _TORCH_TO_SAFETENSORS_DTYPE.get(str(arr.dtype))
+    if st_dtype is None:
+        raise TypeError(f"Unsupported numpy dtype for safetensors streaming: {arr.dtype}")
+    shape = [int(d) for d in arr.shape]
+    return st_dtype, shape, memoryview(arr).cast("B")
+
+
 MAX_SHARD_BYTES_4GIB = 4 * 1024**3
 
 
@@ -210,9 +314,11 @@ class ShardedSafetensorsWriter:
         out_dir: Path,
         *,
         max_shard_bytes: int = MAX_SHARD_BYTES_4GIB,
+        chunk_bytes: int = CHUNK_64_MIB,
     ) -> None:
         self.out_dir = out_dir
         self.max_shard_bytes = max(1, int(max_shard_bytes))
+        self.chunk_bytes = max(1, int(chunk_bytes))
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self._buf: dict[str, Any] = {}
         self._buf_bytes = 0
@@ -223,26 +329,88 @@ class ShardedSafetensorsWriter:
         self._finalized = False
 
     def add_tensor(self, name: str, tensor: Any) -> None:
-        t_cpu = tensor.detach().cpu().contiguous()
-        nbytes = int(t_cpu.numel() * t_cpu.element_size())
+        if self._finalized:
+            raise RuntimeError("Cannot add tensors to ShardedSafetensorsWriter after finalize()")
+        if hasattr(tensor, "detach"):
+            t_cpu = tensor.detach().cpu().contiguous()
+            nbytes = int(t_cpu.numel() * t_cpu.element_size())
+        else:
+            import numpy as np
+
+            t_cpu = np.ascontiguousarray(tensor)
+            nbytes = int(t_cpu.nbytes)
         if self._buf and (self._buf_bytes + nbytes > self.max_shard_bytes):
             self._flush_current(f"model-{len(self._shard_records) + 1:05d}.safetensors")
         self._buf[name] = t_cpu
         self._buf_bytes += nbytes
 
     def _flush_current(self, filename: str) -> None:
-        from safetensors.torch import save_file
-
         if not self._buf:
             return
         part = self.out_dir / f".{filename}.part"
         final = self.out_dir / filename
-        save_file(self._buf, str(part))
-        with part.open("rb") as fh:
-            os.fsync(fh.fileno())
-            posix_fadvise_dontneed(fh.fileno(), 0, part.stat().st_size)
+
+        header: dict[str, Any] = {"__metadata__": {"format": "pt"}}
+        views: list[memoryview] = []
+        cursor = 0
+        for name in sorted(self._buf.keys()):
+            st_dtype, shape, raw_mv = _tensor_to_safetensors_meta_and_view(self._buf[name])
+            end = cursor + len(raw_mv)
+            header[name] = {
+                "dtype": st_dtype,
+                "shape": shape,
+                "data_offsets": [cursor, end],
+            }
+            views.append(raw_mv)
+            cursor = end
+
+        header_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        pad = (-len(header_bytes)) % 8
+        if pad:
+            header_bytes += b" " * pad
+        len_prefix = struct.pack("<Q", len(header_bytes))
+
+        hasher = hashlib.sha256()
+        eff_chunk = self.chunk_bytes
+        try:
+            with part.open("wb", buffering=0) as f_out:
+                out_fd = f_out.fileno()
+                evict_off = 0
+                pending = 0
+
+                def _write_slice(data: bytes | memoryview) -> None:
+                    nonlocal evict_off, pending
+                    mv = memoryview(data)
+                    pos = 0
+                    while pos < len(mv):
+                        room = max(1, eff_chunk - pending)
+                        piece = mv[pos : pos + room]
+                        _write_all_safe(f_out, piece)
+                        hasher.update(piece)
+                        n = len(piece)
+                        pos += n
+                        pending += n
+                        if pending >= eff_chunk:
+                            _fdatasync_best_effort(out_fd)
+                            posix_fadvise_dontneed(out_fd, evict_off, pending)
+                            evict_off += pending
+                            pending = 0
+
+                _write_slice(len_prefix)
+                _write_slice(header_bytes)
+                for raw_mv in views:
+                    if len(raw_mv) > 0:
+                        _write_slice(raw_mv)
+
+                os.fsync(out_fd)
+                if pending > 0:
+                    posix_fadvise_dontneed(out_fd, evict_off, pending)
+        except Exception:
+            part.unlink(missing_ok=True)
+            raise
+
         os_replace_with_retry(part, final)
-        self.file_sha256[filename] = sha256_file_dontneed(final)
+        self.file_sha256[filename] = hasher.hexdigest()
         self.shard_paths.append(final)
         shard_keys = dict.fromkeys(self._buf.keys(), filename)
         self.weight_map.update(shard_keys)
@@ -324,6 +492,7 @@ def iter_safetensors_dir_layers(
     *,
     cast_fp32_to_bf16: bool = False,
     exclude_files: tuple[str, ...] = ("awq_scales.safetensors",),
+    chunk_bytes: int = CHUNK_64_MIB,
 ) -> Iterator[tuple[str, dict[str, Any]]]:
     """Stream safetensors tensors from an arbitrary directory 1 layer group at a time (0 full-shard RAM load)."""
     import re
@@ -352,18 +521,22 @@ def iter_safetensors_dir_layers(
             if len(hdr_len_bytes) != 8:
                 continue
             (hlen,) = struct.unpack("<Q", hdr_len_bytes)
+            if hlen <= 0 or hlen > MAX_SAFETENSORS_HEADER_BYTES:
+                raise ValueError(f"Invalid safetensors header length {hlen} in {shard_path}")
             header = json.loads(fh.read(hlen).decode("utf-8"))
         data_base = 8 + hlen
         entries: dict[str, tuple[str, tuple[int, ...], int, int]] = {}
         for tname, meta in header.items():
             if tname == "__metadata__":
                 continue
-            off0, off1 = meta["data_offsets"]
+            off0, off1 = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
+            if off0 < 0 or off1 < off0:
+                raise ValueError(f"Invalid data_offsets {[off0, off1]} for tensor {tname}")
             entries[tname] = (
                 str(meta["dtype"]),
                 tuple(int(d) for d in meta["shape"]),
-                data_base + int(off0),
-                int(off1) - int(off0),
+                data_base + off0,
+                off1 - off0,
             )
             if _is_vision_tensor_name(tname):
                 gkey = "vision"
@@ -374,7 +547,11 @@ def iter_safetensors_dir_layers(
                     if m
                     else (
                         "tail"
-                        if "lm_head" in tname or ("norm" in tname and "layers" not in tname)
+                        if (
+                            "lm_head" in tname
+                            or ("norm" in tname and "layers" not in tname)
+                            or tname.endswith((".ln_f.weight", ".ln_f.bias"))
+                        )
                         else "embed"
                     )
                 )
@@ -400,15 +577,16 @@ def iter_safetensors_dir_layers(
             spath = model_dir / sname
             smeta = shard_headers[sname]
             with spath.open("rb") as fh:
-                fd = fh.fileno()
                 for tname in names:
                     dt_str, shape, abs_off, nbytes = smeta[tname]
-                    fh.seek(abs_off)
-                    raw = fh.read(nbytes)
-                    posix_fadvise_dontneed(fd, abs_off, nbytes)
                     tdtype = dtype_map[dt_str]
-                    arr = bytearray(raw)
-                    tensor = torch.frombuffer(arr, dtype=tdtype).clone().reshape(shape)
+                    if nbytes == 0:
+                        tensor = torch.empty(shape, dtype=tdtype)
+                    else:
+                        arr = read_exact_chunked_dontneed(
+                            fh, abs_off, nbytes, chunk_bytes=chunk_bytes
+                        )
+                        tensor = torch.frombuffer(arr, dtype=tdtype).clone().reshape(shape)
                     if cast_fp32_to_bf16 and tensor.dtype == torch.float32:
                         tensor = tensor.to(torch.bfloat16)
                     out_tensors[tname] = tensor
@@ -436,6 +614,7 @@ def iter_safetensors_layers(
     topo: ModelTopology,
     *,
     cast_fp32_to_bf16: bool = True,
+    chunk_bytes: int = CHUNK_64_MIB,
 ) -> Iterator[tuple[str, dict[str, Any]]]:
     """Stream safetensors tensors grouped into (non_layer_head, layer.0, ..., non_layer_tail).
 
@@ -464,18 +643,22 @@ def iter_safetensors_layers(
         shard_path = model_dir / shard_name
         with shard_path.open("rb") as fh:
             (hlen,) = struct.unpack("<Q", fh.read(8))
+            if hlen <= 0 or hlen > MAX_SAFETENSORS_HEADER_BYTES:
+                raise ValueError(f"Invalid safetensors header length {hlen} in {shard_path}")
             header = json.loads(fh.read(hlen).decode("utf-8"))
         data_base = 8 + hlen
         entries: dict[str, tuple[str, tuple[int, ...], int, int]] = {}
         for tname, meta in header.items():
             if tname == "__metadata__":
                 continue
-            off0, off1 = meta["data_offsets"]
+            off0, off1 = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
+            if off0 < 0 or off1 < off0:
+                raise ValueError(f"Invalid data_offsets {[off0, off1]} for tensor {tname}")
             entries[tname] = (
                 str(meta["dtype"]),
                 tuple(int(d) for d in meta["shape"]),
-                data_base + int(off0),
-                int(off1) - int(off0),
+                data_base + off0,
+                off1 - off0,
             )
         shard_headers[shard_name] = entries
 
@@ -490,7 +673,11 @@ def iter_safetensors_layers(
                 if m
                 else (
                     "tail"
-                    if "lm_head" in tmeta.name or ("norm" in tmeta.name and "layers" not in tmeta.name)
+                    if (
+                        "lm_head" in tmeta.name
+                        or ("norm" in tmeta.name and "layers" not in tmeta.name)
+                        or tmeta.name.endswith((".ln_f.weight", ".ln_f.bias"))
+                    )
                     else "embed"
                 )
             )
@@ -515,15 +702,16 @@ def iter_safetensors_layers(
             spath = model_dir / sname
             smeta = shard_headers[sname]
             with spath.open("rb") as fh:
-                fd = fh.fileno()
                 for tname in names:
                     dt_str, shape, abs_off, nbytes = smeta[tname]
-                    fh.seek(abs_off)
-                    raw = fh.read(nbytes)
-                    posix_fadvise_dontneed(fd, abs_off, nbytes)
                     tdtype = dtype_map[dt_str]
-                    arr = bytearray(raw)
-                    tensor = torch.frombuffer(arr, dtype=tdtype).clone().reshape(shape)
+                    if nbytes == 0:
+                        tensor = torch.empty(shape, dtype=tdtype)
+                    else:
+                        arr = read_exact_chunked_dontneed(
+                            fh, abs_off, nbytes, chunk_bytes=chunk_bytes
+                        )
+                        tensor = torch.frombuffer(arr, dtype=tdtype).clone().reshape(shape)
                     if cast_fp32_to_bf16 and tensor.dtype == torch.float32:
                         tensor = tensor.to(torch.bfloat16)
                     out_tensors[tname] = tensor

@@ -326,6 +326,30 @@ class CloudBrainSolverProxy(OptimizationSolver):
             for h in history
         ]
 
+        outlier_ratio: float | None = None
+        if assets.act_abs_max and assets.act_q999:
+            import numpy as np
+
+            max_ratio = 0.0
+            for pname, amax_arr in assets.act_abs_max.items():
+                q999_arr = assets.act_q999.get(pname)
+                if q999_arr is None:
+                    continue
+                try:
+                    a_np = np.asarray(amax_arr, dtype=np.float32).reshape(-1)
+                    q_np = np.asarray(q999_arr, dtype=np.float32).reshape(-1)
+                    n = min(a_np.size, q_np.size)
+                    if n <= 0:
+                        continue
+                    ratios = a_np[:n] / np.maximum(q_np[:n], 1e-6)
+                    finite = ratios[np.isfinite(ratios)]
+                    if finite.size > 0:
+                        max_ratio = max(max_ratio, float(np.max(finite)))
+                except (TypeError, ValueError):
+                    continue
+            if math.isfinite(max_ratio) and max_ratio > 0.0:
+                outlier_ratio = round(max_ratio, 4)
+
         payload: dict[str, Any] = {
             "codec_id": track.codec_id,
             "topology": {
@@ -374,6 +398,8 @@ class CloudBrainSolverProxy(OptimizationSolver):
                 "seq_len": 128,
             },
         }
+        if outlier_ratio is not None:
+            payload["outlier_ratio"] = outlier_ratio
         encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         if len(encoded) > MAX_CLOUD_BRAIN_PAYLOAD_BYTES:
             raise ValueError(

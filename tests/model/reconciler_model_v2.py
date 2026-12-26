@@ -1693,6 +1693,56 @@ def _run_config_task(args: tuple[str, int, int, tuple[str, ...], bool, str]) -> 
     return name, std_ok, mutation, code, lines, cov
 
 
+def collect_reachable_job_states(
+    *,
+    max_states: int = 1500,
+    config_names: tuple[str, ...] = ("base", "preempt", "exam_only"),
+) -> list[JobState]:
+    """Explore bounded BFS per config over production ReconcilerKernel returning unique reachable JobStates."""
+    unique_jobs: dict[JobState, None] = {}
+    valid_configs = [c for c in config_names if any(cfg[0] == c for cfg in CONFIGS)]
+    per_cfg_cap = max(50, max_states // max(1, len(valid_configs)))
+    cfg_by_name = {c[0]: c for c in CONFIGS}
+    for cname in valid_configs:
+        _name, retry, sub, feats = cfg_by_name[cname]
+        max_att = sub + (2 if "no_task_retry" in feats else 1)
+        exp = _Explorer(
+            max_retry=retry,
+            max_submit_err=sub,
+            max_attempt=max_att,
+            features=set(feats),
+            mut="",
+        )
+        init_formats = (
+            FORMATS_DEFAULT
+            if ("manifest_variants" in feats or "dev" in feats)
+            else (() if "exam_only" in feats else ("gguf",))
+        )
+        init_job = JobState(
+            dev=("dev" in feats),
+            job_kind="exam_only" if "exam_only" in feats else "optimize",
+            formats=init_formats,
+        )
+        init = MS(job=init_job, std_ok=True)
+        seen: set[MS] = {init}
+        cfg_jobs: dict[JobState, None] = {init.job: None}
+        q: deque[MS] = deque([init])
+        explored = 0
+        while q and explored < per_cfg_cap * 3 and len(cfg_jobs) < per_cfg_cap:
+            cur = q.popleft()
+            explored += 1
+            for _label, nxt, _helpful in exp.events(cur):
+                nxt = exp._canon(exp._track_snap(cur, nxt))
+                cfg_jobs[nxt.job] = None
+                if nxt not in seen:
+                    seen.add(nxt)
+                    q.append(nxt)
+                if len(cfg_jobs) >= per_cfg_cap:
+                    break
+        unique_jobs.update(cfg_jobs)
+    return list(unique_jobs.keys())
+
+
 def contract_checks() -> tuple[int, set[str]]:
     """Exercise defensive guards and canonicalize/exam_only contracts."""
     errors: list[str] = []

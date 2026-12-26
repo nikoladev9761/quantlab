@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import math
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -34,6 +36,27 @@ from quantlab_engine.profiler.activation_slab import (
     compute_max_slab_sequences,
 )
 from quantlab_engine.profiler.kld_tail_ref import save_kld_tail_ref
+
+logger = logging.getLogger(__name__)
+
+
+def _finalize_exact_q999(top_desc: Any, total_count: int) -> np.ndarray:
+    """Compute exact linear-interpolated Q_0.999 from descending top-K values per channel."""
+    cnt = max(1, int(total_count))
+    m = int(top_desc.shape[0])
+    if cnt <= 1 or m <= 1:
+        return top_desc[0].detach().float().cpu().numpy().astype(np.float32)
+
+    p = 0.999 * float(cnt - 1)
+    lo = math.floor(p)
+    hi = math.ceil(p)
+    frac = p - float(lo)
+    idx_lo = min(m - 1, max(0, cnt - 1 - lo))
+    idx_hi = min(m - 1, max(0, cnt - 1 - hi))
+    v_lo = top_desc[idx_lo].float()
+    v_hi = top_desc[idx_hi].float()
+    q = v_lo + frac * (v_hi - v_lo)
+    return q.detach().cpu().numpy().astype(np.float32)
 
 
 def _make_causal_mask(
@@ -214,6 +237,7 @@ class UnifiedModelProfiler:
             else load_kld_reference_texts(data_dir=eff_data_dir)
         )
 
+        tok_tag = f"llama_cpp:{llama_tokenizer_gguf.name}" if llama_tokenizer_gguf is not None else "hf"
         if calib_id_override:
             calib_sha = str(calib_id_override)
         elif calib_token_ids is not None:
@@ -221,15 +245,23 @@ class UnifiedModelProfiler:
                 json.dumps({"token_ids": [list(r) for r in calib_token_ids], "seq_len": eff_seq_len}).encode("utf-8")
             ).hexdigest()[:16]
         else:
-            calib_sha = compute_calib_sha256(eff_calib_texts, seq_len=eff_seq_len)
+            base_calib_sha = compute_calib_sha256(eff_calib_texts, seq_len=eff_seq_len)
+            calib_sha = (
+                hashlib.sha256(f"{base_calib_sha}:{tok_tag}".encode()).hexdigest()[:16]
+                if llama_tokenizer_gguf is not None
+                else base_calib_sha
+            )
 
         if kld_token_ids is not None:
             kld_key = hashlib.sha256(
                 json.dumps({"kld_token_ids": [list(r) for r in kld_token_ids], "seq_len": eff_seq_len}).encode("utf-8")
             ).hexdigest()[:16]
         else:
+            kld_payload: dict[str, Any] = {"kld_texts": kld_texts, "seq_len": eff_seq_len}
+            if llama_tokenizer_gguf is not None:
+                kld_payload["tokenizer"] = tok_tag
             kld_key = hashlib.sha256(
-                json.dumps({"kld_texts": kld_texts, "seq_len": eff_seq_len}).encode("utf-8")
+                json.dumps(kld_payload).encode("utf-8")
             ).hexdigest()[:16]
 
         cached = self.cache.load(topo.behavior_fingerprint, calib_sha, kld_key)
@@ -272,6 +304,22 @@ class UnifiedModelProfiler:
                 else None
             )
             if llama_ids is not None:
+                # Verify token-ID parity against HF tokenizer (§3.1) and prefer llama.cpp IDs
+                hf_enc = tokenizer(list(texts), add_special_tokens=False, truncation=False)
+                hf_lists = [list(ids) for ids in hf_enc["input_ids"]]
+                mismatches = sum(
+                    1
+                    for a, b in zip(llama_ids, hf_lists, strict=False)
+                    if list(a) != list(b)
+                )
+                if mismatches > 0:
+                    logger.warning(
+                        "llama.cpp vs transformers tokenizer differed on %d/%d texts for %s; "
+                        "using llama.cpp token_ids as canonical shared stream (§3.1).",
+                        mismatches,
+                        len(llama_ids),
+                        llama_tokenizer_gguf,
+                    )
                 raw_lists: list[list[int]] = llama_ids
             else:
                 enc = tokenizer(list(texts), add_special_tokens=False, truncation=False)
@@ -314,11 +362,17 @@ class UnifiedModelProfiler:
         )
 
         # Cross-chunk accumulators per projection & per layer
+        total_calib_tokens = max(1, int((calib_mask_t != 0).sum().item()))
+        # Exact top-K tail size guaranteeing exact global Q_0.999 across all chunks/batches
+        q999_k_keep = min(
+            total_calib_tokens,
+            math.ceil(0.001 * max(1, total_calib_tokens - 1)) + 2,
+        )
         global_sum_sq: dict[str, Any] = {}
         global_tok_count: dict[str, int] = {}
         global_abs_max: dict[str, Any] = {}
-        global_q999_sum: dict[str, Any] = {}
-        global_q999_batches: dict[str, int] = {}
+        global_top_k: dict[str, Any] = {}
+        finalized_act_q999: dict[str, np.ndarray] = {}
         layer_gain_accum: dict[int, float] = {}
         layer_gain_count: dict[int, int] = {}
         kld_logits_batches: list[Any] = []
@@ -334,15 +388,33 @@ class UnifiedModelProfiler:
             (start, min(start + max_slab_seqs, n_calib))
             for start in range(0, n_calib, max_slab_seqs)
         ]
+        n_kld = int(kld_ids_t.shape[0])
+        kld_chunk_ranges = [
+            (start, min(start + max_slab_seqs, n_kld))
+            for start in range(0, n_kld, max_slab_seqs)
+        ]
+        total_chunks = max(len(calib_chunk_ranges), len(kld_chunk_ranges))
+        last_calib_chunk_idx = len(calib_chunk_ranges) - 1
 
         with torch.inference_mode():
-            for chunk_idx, (c_start, c_end) in enumerate(calib_chunk_ranges):
-                run_kld_this_chunk = chunk_idx == 0
-                c_id_batches = _split_batches(calib_ids_t[c_start:c_end])
-                c_mask_batches = _split_batches(calib_mask_t[c_start:c_end])
+            for chunk_idx in range(total_chunks):
+                has_calib = chunk_idx < len(calib_chunk_ranges)
+                has_kld = chunk_idx < len(kld_chunk_ranges)
+                if has_calib:
+                    c_start, c_end = calib_chunk_ranges[chunk_idx]
+                    c_id_batches = _split_batches(calib_ids_t[c_start:c_end])
+                    c_mask_batches = _split_batches(calib_mask_t[c_start:c_end])
+                else:
+                    c_id_batches = []
+                    c_mask_batches = []
 
-                k_id_batches = _split_batches(kld_ids_t[:max_slab_seqs]) if run_kld_this_chunk else []
-                k_mask_batches = _split_batches(kld_mask_t[:max_slab_seqs]) if run_kld_this_chunk else []
+                if has_kld:
+                    k_start, k_end = kld_chunk_ranges[chunk_idx]
+                    k_id_batches = _split_batches(kld_ids_t[k_start:k_end])
+                    k_mask_batches = _split_batches(kld_mask_t[k_start:k_end])
+                else:
+                    k_id_batches = []
+                    k_mask_batches = []
 
                 calib_slab = ActivationSlab(micro_batch_size=eff_micro_bs, max_bytes=MAX_SLAB_BYTES)
                 kld_slab = ActivationSlab(micro_batch_size=eff_micro_bs, max_bytes=MAX_SLAB_BYTES)
@@ -360,13 +432,14 @@ class UnifiedModelProfiler:
                                 (v for k, v in weights.items() if "embed_tokens.weight" in k),
                                 next(iter(weights.values())),
                             )
-                        if run_kld_this_chunk and topo.arch.tie_word_embeddings:
+                        if has_kld and topo.arch.tie_word_embeddings:
                             embed_weight_cpu = emb_w.clone()
                         emb_gpu = emb_w.to(device=device, dtype=work_dtype)
-                        calib_slab.set_batches(
-                            [torch.nn.functional.embedding(b.to(device), emb_gpu) for b in c_id_batches]
-                        )
-                        if run_kld_this_chunk:
+                        if has_calib:
+                            calib_slab.set_batches(
+                                [torch.nn.functional.embedding(b.to(device), emb_gpu) for b in c_id_batches]
+                            )
+                        if has_kld:
                             kld_slab.set_batches(
                                 [torch.nn.functional.embedding(b.to(device), emb_gpu) for b in k_id_batches]
                             )
@@ -398,28 +471,54 @@ class UnifiedModelProfiler:
                         # Active valid-token mask shared with forward hooks (excludes PAD tokens!)
                         active_valid_mask: list[Any] = [None]
                         handles = []
+                        layer_seen_projs: set[str] = set()
 
-                        def _record_stats(proj_full_name: str, x_2d: Any) -> None:
+                        def _record_stats(
+                            proj_full_name: str,
+                            x_2d: Any,
+                            _seen: set[str] = layer_seen_projs,
+                        ) -> None:
                             if int(x_2d.shape[0]) == 0:
                                 return
+                            finite_rows = torch.isfinite(x_2d).all(dim=-1)
+                            if not bool(finite_rows.all().item()):
+                                dropped = int((~finite_rows).sum().item())
+                                logger.warning(
+                                    "UnifiedModelProfiler dropped %d non-finite activation rows for %s",
+                                    dropped,
+                                    proj_full_name,
+                                )
+                                x_2d = x_2d[finite_rows]
+                            n_tok = int(x_2d.shape[0])
+                            if n_tok == 0:
+                                return
+                            _seen.add(proj_full_name)
                             x_abs = x_2d.abs()
                             sq = (x_2d * x_2d).sum(dim=0).cpu()
                             mx = x_abs.amax(dim=0).cpu()
-                            batch_q999 = torch.quantile(x_abs, 0.999, dim=0).cpu()
+                            new_cnt = global_tok_count.get(proj_full_name, 0) + n_tok
+                            k_eff = max(
+                                q999_k_keep,
+                                math.ceil(0.001 * max(1, new_cnt - 1)) + 2,
+                            )
+                            k_cur = min(n_tok, k_eff)
+                            cur_top = torch.topk(x_abs, k=k_cur, dim=0, largest=True, sorted=True).values.cpu()
                             if proj_full_name not in global_sum_sq:
                                 global_sum_sq[proj_full_name] = sq
-                                global_tok_count[proj_full_name] = int(x_2d.shape[0])
+                                global_tok_count[proj_full_name] = n_tok
                                 global_abs_max[proj_full_name] = mx
-                                global_q999_sum[proj_full_name] = batch_q999
-                                global_q999_batches[proj_full_name] = 1
+                                global_top_k[proj_full_name] = cur_top
                             else:
                                 global_sum_sq[proj_full_name] += sq
-                                global_tok_count[proj_full_name] += int(x_2d.shape[0])
+                                global_tok_count[proj_full_name] = new_cnt
                                 global_abs_max[proj_full_name] = torch.maximum(
                                     global_abs_max[proj_full_name], mx
                                 )
-                                global_q999_sum[proj_full_name] += batch_q999
-                                global_q999_batches[proj_full_name] += 1
+                                combined = torch.cat([global_top_k[proj_full_name], cur_top], dim=0)
+                                k_merged = min(int(combined.shape[0]), k_eff)
+                                global_top_k[proj_full_name] = torch.topk(
+                                    combined, k=k_merged, dim=0, largest=True, sorted=True
+                                ).values
 
                         def _make_hook(
                             proj_full_name: str,
@@ -478,51 +577,61 @@ class UnifiedModelProfiler:
 
                             return _hook
 
-                        for sub_name, sub_mod in layer_mod.named_modules():
-                            if isinstance(sub_mod, nn.Linear):
-                                full_name = f"{prefix}{sub_name}.weight"
-                                handles.append(sub_mod.register_forward_hook(_make_hook(full_name)))
-                            elif hasattr(sub_mod, "gate_up_proj") and hasattr(sub_mod, "down_proj"):
-                                handles.append(
-                                    sub_mod.register_forward_hook(_make_fused_experts_hook(sub_name))
-                                )
+                        if has_calib:
+                            try:
+                                for sub_name, sub_mod in layer_mod.named_modules():
+                                    if isinstance(sub_mod, nn.Linear):
+                                        full_name = f"{prefix}{sub_name}.weight"
+                                        handles.append(sub_mod.register_forward_hook(_make_hook(full_name)))
+                                    elif hasattr(sub_mod, "gate_up_proj") and hasattr(sub_mod, "down_proj"):
+                                        handles.append(
+                                            sub_mod.register_forward_hook(_make_fused_experts_hook(sub_name))
+                                        )
 
-                        for b_idx in range(len(calib_slab)):
-                            batch_cpu = calib_slab.get_batch(b_idx)
-                            mask_cpu = c_mask_batches[b_idx]
-                            bs, sl, _ = batch_cpu.shape
-                            hs = batch_cpu.to(device=device, dtype=work_dtype)
-                            pos_ids = torch.arange(sl, device=device).unsqueeze(0).expand(bs, sl)
-                            cmask = _make_causal_mask(
-                                bs, sl, work_dtype, device, attention_mask=mask_cpu
-                            )
-                            pos_emb = rotary_emb(hs, pos_ids) if rotary_emb is not None else None
-                            valid_flat = (mask_cpu.to(device) != 0).reshape(-1)
-                            active_valid_mask[0] = valid_flat
-                            out = layer_mod(
-                                hs,
-                                attention_mask=cmask,
-                                position_ids=pos_ids,
-                                position_embeddings=pos_emb,
-                            )
-                            if isinstance(out, tuple):
-                                out = out[0]
-                            hs_valid = hs.float().reshape(-1, hs.shape[-1])[valid_flat]
-                            out_valid = out.float().reshape(-1, out.shape[-1])[valid_flat]
-                            if int(hs_valid.shape[0]) > 0:
-                                delta_norm = (out_valid - hs_valid).norm().item()
-                                in_norm = max(hs_valid.norm().item(), 1e-6)
-                                layer_gain_accum[layer_idx] = (
-                                    layer_gain_accum.get(layer_idx, 0.0) + 1.0 + delta_norm / in_norm
-                                )
-                                layer_gain_count[layer_idx] = layer_gain_count.get(layer_idx, 0) + 1
-                            calib_slab.replace_batch(b_idx, out)
+                                for b_idx in range(len(calib_slab)):
+                                    batch_cpu = calib_slab.get_batch(b_idx)
+                                    mask_cpu = c_mask_batches[b_idx]
+                                    bs, sl, _ = batch_cpu.shape
+                                    hs = batch_cpu.to(device=device, dtype=work_dtype)
+                                    pos_ids = torch.arange(sl, device=device).unsqueeze(0).expand(bs, sl)
+                                    cmask = _make_causal_mask(
+                                        bs, sl, work_dtype, device, attention_mask=mask_cpu
+                                    )
+                                    pos_emb = rotary_emb(hs, pos_ids) if rotary_emb is not None else None
+                                    valid_flat = (mask_cpu.to(device) != 0).reshape(-1)
+                                    active_valid_mask[0] = valid_flat
+                                    out = layer_mod(
+                                        hs,
+                                        attention_mask=cmask,
+                                        position_ids=pos_ids,
+                                        position_embeddings=pos_emb,
+                                    )
+                                    if isinstance(out, tuple):
+                                        out = out[0]
+                                    hs_valid = hs.float().reshape(-1, hs.shape[-1])[valid_flat]
+                                    out_valid = out.float().reshape(-1, out.shape[-1])[valid_flat]
+                                    if int(hs_valid.shape[0]) > 0:
+                                        delta_norm = (out_valid - hs_valid).norm().item()
+                                        in_norm = max(hs_valid.norm().item(), 1e-6)
+                                        if math.isfinite(delta_norm) and math.isfinite(in_norm):
+                                            layer_gain_accum[layer_idx] = (
+                                                layer_gain_accum.get(layer_idx, 0.0) + 1.0 + delta_norm / in_norm
+                                            )
+                                            layer_gain_count[layer_idx] = layer_gain_count.get(layer_idx, 0) + 1
+                                    calib_slab.replace_batch(b_idx, out)
+                            finally:
+                                active_valid_mask[0] = None
+                                for h in handles:
+                                    h.remove()
+                            if chunk_idx == last_calib_chunk_idx:
+                                for pname in layer_seen_projs:
+                                    top_buf = global_top_k.pop(pname, None)
+                                    if top_buf is not None:
+                                        finalized_act_q999[pname] = _finalize_exact_q999(
+                                            top_buf, global_tok_count[pname]
+                                        )
 
-                        active_valid_mask[0] = None
-                        for h in handles:
-                            h.remove()
-
-                        if run_kld_this_chunk:
+                        if has_kld:
                             for b_idx in range(len(kld_slab)):
                                 batch_cpu = kld_slab.get_batch(b_idx)
                                 mask_cpu = k_mask_batches[b_idx]
@@ -548,12 +657,12 @@ class UnifiedModelProfiler:
                         if device.type == "cuda":
                             torch.cuda.empty_cache()
 
-                    elif group_name == "tail" and run_kld_this_chunk:
+                    elif group_name == "tail" and has_kld:
                         tail_weights.update(weights)
 
                 calib_slab.clear()
 
-                if run_kld_this_chunk:
+                if has_kld:
                     if norm_mod is not None:
                         norm_mod.to_empty(device=device)
                         norm_sd = _strip_prefix(tail_weights, "model.norm.")
@@ -597,8 +706,10 @@ class UnifiedModelProfiler:
             cnt = max(1, global_tok_count[proj_name])
             diag_hessian[proj_name] = (sq_sum / float(cnt)).numpy().astype(np.float32)
             act_abs_max[proj_name] = global_abs_max[proj_name].numpy().astype(np.float32)
-            nb = max(1, global_q999_batches[proj_name])
-            act_q999[proj_name] = (global_q999_sum[proj_name] / float(nb)).numpy().astype(np.float32)
+            if proj_name in finalized_act_q999:
+                act_q999[proj_name] = finalized_act_q999[proj_name]
+            else:
+                act_q999[proj_name] = _finalize_exact_q999(global_top_k[proj_name], cnt)
 
         layer_sensitivity: dict[int, float] = {}
         for layer_idx, acc in sorted(layer_gain_accum.items()):
@@ -615,7 +726,7 @@ class UnifiedModelProfiler:
             calib_sha256=calib_sha,
             kld_key=kld_key,
             calib_token_ids=calib_ids_t.tolist(),
-            kld_token_ids=kld_ids_t[:max_slab_seqs].tolist(),
+            kld_token_ids=kld_ids_t.tolist(),
             diag_hessian=diag_hessian,
             act_abs_max=act_abs_max,
             act_q999=act_q999,

@@ -135,7 +135,20 @@ class GatePolicy:
     publish: bool = True
 
     def validate(self) -> None:
-        """Enforce >= 4-bit precision floor, valid gate bounds, and alpha ledger budget."""
+        """Enforce finite bounds, >= 4-bit precision floor, valid gate bounds, and alpha ledger budget."""
+        for fname, val in (
+            ("min_bits_per_weight", self.min_bits_per_weight),
+            ("threshold_avg", self.threshold_avg),
+            ("familywise_confidence", self.familywise_confidence),
+        ):
+            if not math.isfinite(val):
+                raise ValueError(f"GatePolicy.{fname} must be finite, got {val}")
+        if self.floor_task is not None and not math.isfinite(self.floor_task):
+            raise ValueError(f"GatePolicy.floor_task must be finite, got {self.floor_task}")
+        if self.min_bits_per_weight <= 0.0:
+            raise ValueError(
+                f"GatePolicy.min_bits_per_weight must be positive, got {self.min_bits_per_weight}"
+            )
         if self.publish and self.min_bits_per_weight < 4.0:
             raise ValueError("min_bits_per_weight < 4.0 cannot publish artifacts")
         if self.min_bits_per_weight < 4.0 and not self.test_mode:
@@ -160,8 +173,8 @@ class GatePolicy:
             if topic not in VALID_TOPIC_IDS:
                 raise ValueError(f"Unknown topic_id in GatePolicy.user_topics: {topic}")
         if self.alpha_schedule:
-            if any(a <= 0.0 for a in self.alpha_schedule):
-                raise ValueError("All alpha_schedule entries must be strictly positive")
+            if any((not math.isfinite(a)) or a <= 0.0 for a in self.alpha_schedule):
+                raise ValueError("All alpha_schedule entries must be finite and strictly positive")
             alpha_budget = round(1.0 - self.familywise_confidence, 12)
             if math.fsum(self.alpha_schedule) > alpha_budget + 1e-12:
                 raise ValueError(

@@ -602,6 +602,11 @@ class MainWindow(QMainWindow):
             self.settings_page.about_panel.set_update_available(None)
             set_badge(self.api_key_pill, "API Key: Revoked", "red")
             set_badge(self.update_pill, "Updates blocked", "red")
+        elif state == "update_required":
+            set_badge(self.api_key_pill, "Update Required (426)", "amber")
+            set_badge(self.update_pill, "Update Required", "amber")
+            if os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+                self._trigger_update_check(open_dialog=False)
         else:
             self._latest_update_result = None
             self.settings_page.about_panel.set_update_available(None)

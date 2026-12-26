@@ -123,6 +123,7 @@ def _maybe_transform_layer_weights(
     transform: TransformSpec | None,
     diag_hessian: dict[str, Any] | None = None,
     verify_parity: bool = True,
+    sample_activations: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Apply optional recipe.transform cleanly to one layer group with < 1e-3 logit parity gate (§3.2)."""
     if transform is None or transform.kind == "none" or not gkey.startswith("layer."):
@@ -130,6 +131,7 @@ def _maybe_transform_layer_weights(
     import torch
 
     from quantlab_engine.transforms import (
+        build_calib_sample_activations,
         get_transform_pass,
         resolve_hadamard_block_size,
         verify_transform_logit_parity,
@@ -148,9 +150,12 @@ def _maybe_transform_layer_weights(
     folded_f32, _ = xform.fold_layer(layer_idx, orig_f32, dict(diag_hessian or {}), transform)
 
     if verify_parity:
-        rng = np.random.default_rng(20261124 + layer_idx)
         dim = max(1, int(topo.arch.hidden_size))
-        sample_in = (rng.standard_normal((2, dim)) * 0.25).astype(np.float32)
+        sample_in = (
+            sample_activations
+            if sample_activations is not None
+            else build_calib_sample_activations(None, None, hidden_size=dim, layer_idx=layer_idx)
+        )
         rot_bs: int | None = None
         if transform.kind == "hadamard_rotate" and bool(transform.params.get("rotate_residual", True)):
             req_bs = int(transform.params.get("block_size", 64))
@@ -191,7 +196,11 @@ def _maybe_transform_endpoints(
     ):
         return weights, False
 
-    from quantlab_engine.transforms import fold_residual_endpoints, get_transform_pass
+    from quantlab_engine.transforms import (
+        fold_residual_endpoints,
+        get_transform_pass,
+        resolve_endpoint_keys,
+    )
 
     xform = get_transform_pass(transform.kind)
     if not xform.is_supported(topo, "fp8"):
@@ -201,17 +210,28 @@ def _maybe_transform_endpoints(
     out = dict(weights)
 
     if gkey == "embed" and out:
-        emb_k = "model.embed_tokens.weight" if "model.embed_tokens.weight" in out else next(iter(out))
+        emb_k, _, _ = resolve_endpoint_keys(out)
+        emb_k = emb_k or next(iter(out))
         emb_w = out[emb_k]
         if topo.arch.tie_word_embeddings:
             orig_embed_cache["weight"] = emb_w.clone() if hasattr(emb_w, "clone") else emb_w
+            orig_embed_cache["embed_key"] = emb_k
         emb_rot, _, _ = fold_residual_endpoints(emb_w, emb_w[:1], None, block_size=block_size)
         out[emb_k] = emb_rot
         return out, False
 
     if gkey == "tail" and out:
-        lm_w = out.get("lm_head.weight")
-        norm_w = out.get("model.norm.weight")
+        _, norm_k, lm_k = resolve_endpoint_keys(out)
+        lm_w = out.get(lm_k) if lm_k is not None else None
+        norm_w = out.get(norm_k) if norm_k is not None else None
+        saved_emb_k = str(orig_embed_cache.get("embed_key", ""))
+        default_lm_k = (
+            "language_model.lm_head.weight"
+            if saved_emb_k.startswith("language_model.")
+            else "lm_head.weight"
+        )
+        out_lm_k = lm_k or default_lm_k
+        out_norm_k = norm_k or "model.norm.weight"
         untie = lm_w is None and topo.arch.tie_word_embeddings
         if untie:
             orig_emb = orig_embed_cache.pop("weight", None)
@@ -221,18 +241,18 @@ def _maybe_transform_endpoints(
                 orig_emb, None, norm_w, block_size=block_size, untie_from_embed=True
             )
             if lm_rot is not None:
-                out["lm_head.weight"] = lm_rot
+                out[out_lm_k] = lm_rot
             if norm_rot is not None:
-                out["model.norm.weight"] = norm_rot
+                out[out_norm_k] = norm_rot
             return out, True
         if lm_w is not None:
             _, lm_rot, norm_rot = fold_residual_endpoints(
                 lm_w[:1], lm_w, norm_w, block_size=block_size, untie_from_embed=False
             )
             if lm_rot is not None:
-                out["lm_head.weight"] = lm_rot
+                out[out_lm_k] = lm_rot
             if norm_rot is not None:
-                out["model.norm.weight"] = norm_rot
+                out[out_norm_k] = norm_rot
         return out, False
 
     return weights, False
@@ -248,6 +268,7 @@ def quantize_fp8_to_dir(
     use_model_free_ptq: bool = True,
     transform: TransformSpec | None = None,
     diag_hessian: dict[str, Any] | None = None,
+    calib_token_ids: Sequence[Sequence[int]] | None = None,
 ) -> dict[str, str]:
     """Emit FP8_DYNAMIC checkpoint into out_dir (<=4 GiB shards) and return per-tensor SHA-256 map."""
     import torch
@@ -301,15 +322,31 @@ def quantize_fp8_to_dir(
             tensor_digests = {}
 
     # Deterministic GPU-accelerated streaming emission with <= 4 GiB bounded shards and POSIX_FADV_DONTNEED
+    from quantlab_engine.transforms import build_calib_sample_activations, resolve_endpoint_keys
+
     dev = fp8_compute_device()
     writer = ShardedSafetensorsWriter(out_dir, max_shard_bytes=MAX_SHARD_BYTES_4GIB)
     tensor_digests = {}
     orig_embed_cache: dict[str, Any] = {}
     untied_head = False
+    calib_sample_acts: np.ndarray | None = None
     for gkey, raw_weights in iter_safetensors_layers(model_dir, topo, cast_fp32_to_bf16=True):
+        if gkey == "embed" and calib_token_ids:
+            emb_k, _, _ = resolve_endpoint_keys(raw_weights)
+            if emb_k is not None:
+                calib_sample_acts = build_calib_sample_activations(
+                    raw_weights[emb_k],
+                    calib_token_ids,
+                    hidden_size=max(1, int(topo.arch.hidden_size)),
+                )
         if gkey.startswith("layer."):
             weights = _maybe_transform_layer_weights(
-                gkey, raw_weights, topo=topo, transform=transform, diag_hessian=diag_hessian
+                gkey,
+                raw_weights,
+                topo=topo,
+                transform=transform,
+                diag_hessian=diag_hessian,
+                sample_activations=calib_sample_acts,
             )
         else:
             weights, did_untie = _maybe_transform_endpoints(
@@ -358,18 +395,35 @@ def compute_fp8_digests_in_ram(
     ignore_patterns: str | Sequence[str] | None = None,
     transform: TransformSpec | None = None,
     diag_hessian: dict[str, Any] | None = None,
+    calib_token_ids: Sequence[Sequence[int]] | None = None,
 ) -> dict[str, str]:
     """Quantize layer-by-layer (GPU-accelerated) to record exact per-tensor digests without disk writes."""
     import torch
+
+    from quantlab_engine.transforms import build_calib_sample_activations, resolve_endpoint_keys
 
     dev = fp8_compute_device()
     normalized_ignore = normalize_ignore_patterns(ignore_patterns)
     digests: dict[str, str] = {}
     orig_embed_cache: dict[str, Any] = {}
+    calib_sample_acts: np.ndarray | None = None
     for gkey, raw_weights in iter_safetensors_layers(model_dir, topo, cast_fp32_to_bf16=True):
+        if gkey == "embed" and calib_token_ids:
+            emb_k, _, _ = resolve_endpoint_keys(raw_weights)
+            if emb_k is not None:
+                calib_sample_acts = build_calib_sample_activations(
+                    raw_weights[emb_k],
+                    calib_token_ids,
+                    hidden_size=max(1, int(topo.arch.hidden_size)),
+                )
         if gkey.startswith("layer."):
             weights = _maybe_transform_layer_weights(
-                gkey, raw_weights, topo=topo, transform=transform, diag_hessian=diag_hessian
+                gkey,
+                raw_weights,
+                topo=topo,
+                transform=transform,
+                diag_hessian=diag_hessian,
+                sample_activations=calib_sample_acts,
             )
         else:
             weights, _ = _maybe_transform_endpoints(

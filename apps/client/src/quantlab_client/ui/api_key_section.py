@@ -156,10 +156,20 @@ class ApiKeyPanel(QWidget):
             self.solver_note.setText(
                 "Cloud optimization and software updates are unavailable with this key. You can still optimize models locally."
             )
+        elif state == "update_required":
+            self.banner.set_banner(
+                "Client Update Required (HTTP 426)",
+                detail or "Your QuantLab Desktop version is below the server minimum. Download the latest update to restore Cloud features.",
+                tone="amber",
+                badge_text="HTTP 426",
+            )
+            self.solver_note.setText(
+                "Cloud optimization is paused until you update QuantLab Desktop. Your saved key can still download signed updates, and local optimization remains available."
+            )
         else:
             self.banner.set_banner(
                 "Running in Local-Only Mode (No Key)",
-                "Optimization and Topic Exams run locally on your hardware. Enter an API key anytime to unlock Cloud features and updates.",
+                detail or "Optimization and Topic Exams run locally on your hardware. Enter an API key anytime to unlock Cloud features and updates.",
                 tone="blue",
                 badge_text="Local-Only",
             )
@@ -194,7 +204,7 @@ class ApiKeyPanel(QWidget):
         elif status_code == 426:
             save_api_key(raw)
             self._apply_state(
-                "offline",
+                "update_required",
                 "Client version is below server minimum (HTTP 426). Please update QuantLab Desktop.",
             )
         else:

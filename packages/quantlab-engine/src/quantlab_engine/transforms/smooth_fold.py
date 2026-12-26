@@ -10,6 +10,8 @@ from quantlab_core.ir.recipe import TransformSpec
 from quantlab_core.ir.topology import ModelTopology
 from quantlab_core.ports.transform import TransformPass
 
+from quantlab_engine.transforms.layout import resolve_layer_transform_layout
+
 
 def _to_f32_np(tensor: Any) -> tuple[np.ndarray, bool, Any]:
     if hasattr(tensor, "detach"):
@@ -52,31 +54,11 @@ class SmoothScaleTransform(TransformPass):
         min_scale = float(spec.params.get("min_scale", 0.25))
         max_scale = float(spec.params.get("max_scale", 4.0))
 
-        prefix = f"model.layers.{layer_idx}."
+        layout = resolve_layer_transform_layout(layer_idx, layer_tensors)
         out_tensors = dict(layer_tensors)
         out_hess = dict(diag_hessian)
 
-        groups = (
-            (
-                f"{prefix}input_layernorm.weight",
-                f"{prefix}input_layernorm.bias",
-                (
-                    f"{prefix}self_attn.q_proj.weight",
-                    f"{prefix}self_attn.k_proj.weight",
-                    f"{prefix}self_attn.v_proj.weight",
-                ),
-            ),
-            (
-                f"{prefix}post_attention_layernorm.weight",
-                f"{prefix}post_attention_layernorm.bias",
-                (
-                    f"{prefix}mlp.gate_proj.weight",
-                    f"{prefix}mlp.up_proj.weight",
-                ),
-            ),
-        )
-
-        for norm_w_name, norm_b_name, proj_names in groups:
+        for norm_w_name, norm_b_name, proj_names in layout.norm_groups:
             if norm_w_name not in out_tensors:
                 continue
             present_projs = [p for p in proj_names if p in out_tensors]

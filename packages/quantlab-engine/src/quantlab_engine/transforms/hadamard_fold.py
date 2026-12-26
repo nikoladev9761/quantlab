@@ -9,6 +9,8 @@ from quantlab_core.ir.recipe import TransformSpec
 from quantlab_core.ir.topology import ModelTopology
 from quantlab_core.ports.transform import TransformPass
 
+from quantlab_engine.transforms.layout import resolve_layer_transform_layout
+
 
 def _to_f32_np(tensor: Any) -> tuple[np.ndarray, bool, Any]:
     if hasattr(tensor, "detach"):
@@ -92,26 +94,12 @@ class HadamardRotateTransform(TransformPass):
         req_block = int(spec.params.get("block_size", 64))
         rotate_residual = bool(spec.params.get("rotate_residual", True))
 
-        prefix = f"model.layers.{layer_idx}."
+        layout = resolve_layer_transform_layout(layer_idx, layer_tensors)
         out_tensors = dict(layer_tensors)
         out_hess = dict(diag_hessian)
 
-        norm_groups = (
-            (
-                f"{prefix}input_layernorm.weight",
-                (
-                    f"{prefix}self_attn.q_proj.weight",
-                    f"{prefix}self_attn.k_proj.weight",
-                    f"{prefix}self_attn.v_proj.weight",
-                ),
-            ),
-            (
-                f"{prefix}post_attention_layernorm.weight",
-                (
-                    f"{prefix}mlp.gate_proj.weight",
-                    f"{prefix}mlp.up_proj.weight",
-                ),
-            ),
+        norm_groups = tuple(
+            (nw_name, proj_names) for nw_name, _nb_name, proj_names in layout.norm_groups
         )
 
         q_cached: np.ndarray | None = None
@@ -142,15 +130,14 @@ class HadamardRotateTransform(TransformPass):
 
                 if pname in out_hess:
                     h_np, h_is_pt, h_orig = _to_f32_np(out_hess[pname])
-                    h_eff = h_np.reshape(-1) * (g_np * g_np)
+                    # Absorbing RMSNorm gain g into W' = W diag(g) Q^T scales linear input by 1/g,
+                    # so diagonal Hessian rescales analytically as h_j / g_j^2 before rotation (§3.2).
+                    h_eff = h_np.reshape(-1) / np.maximum(g_np * g_np, 1e-12)
                     h_rot = _block_average_hessian(h_eff, eff_block)
                     out_hess[pname] = _restore_like(h_rot, h_is_pt, h_orig)
 
         if rotate_residual:
-            for out_proj in (
-                f"{prefix}self_attn.o_proj.weight",
-                f"{prefix}mlp.down_proj.weight",
-            ):
+            for out_proj in layout.output_projs:
                 if out_proj not in out_tensors:
                     continue
                 w_np, w_is_pt, w_orig = _to_f32_np(out_tensors[out_proj])

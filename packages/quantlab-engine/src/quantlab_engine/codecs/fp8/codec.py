@@ -179,6 +179,7 @@ class FP8Codec(QuantCodec):
                 use_model_free_ptq=not bool(ctx.metadata.get("skip_model_free_ptq", False)),
                 transform=recipe.transform,
                 diag_hessian=assets.diag_hessian,
+                calib_token_ids=assets.calib_token_ids,
             )
             file_hashes: dict[str, str] = {}
             total_bytes = 0
@@ -207,6 +208,7 @@ class FP8Codec(QuantCodec):
                 use_model_free_ptq=not bool(ctx.metadata.get("skip_model_free_ptq", False)),
                 transform=recipe.transform,
                 diag_hessian=assets.diag_hessian,
+                calib_token_ids=assets.calib_token_ids,
             )
             return out_dir
 
@@ -217,6 +219,7 @@ class FP8Codec(QuantCodec):
             ignore_patterns=ignore_patterns,
             transform=recipe.transform,
             diag_hessian=assets.diag_hessian,
+            calib_token_ids=assets.calib_token_ids,
         )
         ref_id = f"fp8:{ctx.job_id}:{ctx.candidate_id}"
         _FP8_DIGEST_META_STORE[ref_id] = {

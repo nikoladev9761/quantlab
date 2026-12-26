@@ -58,27 +58,53 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Build quantlab-worker (C4a)
-        id: worker
+      - name: Build quantlab-worker (C4a) locally for isolation gate
         uses: docker/build-push-action@v6
         with:
           context: .
           file: docker/worker.Dockerfile
-          push: ${{ steps.meta.outputs.should_push == 'true' }}
-          load: ${{ steps.meta.outputs.should_push != 'true' }}
+          push: false
+          load: true
           tags: |
             ${{ env.IMAGE_PREFIX }}/quantlab-worker:${{ steps.meta.outputs.tag }}
             ${{ env.IMAGE_PREFIX }}/quantlab-worker:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Build quantlab-worker-vllm (C4b)
-        id: worker_vllm
+      - name: Verify quantlab-worker (C4a) zero quantlab_pareto* isolation (Invariant 2)
+        run: |
+          out="$(docker run --rm --entrypoint /opt/venv/bin/python \
+            "${IMAGE_PREFIX}/quantlab-worker:${{ steps.meta.outputs.tag }}" -c \
+            "import importlib.util, sys, quantlab_core, quantlab_engine; \
+             bad = [m for m in ('quantlab_pareto', 'quantlab_pareto_core') if importlib.util.find_spec(m) is not None]; \
+             assert not bad, f'INVARIANT 2 VIOLATION: private modules found: {bad}'; \
+             for m in ('quantlab_pareto', 'quantlab_pareto_core'): \
+                 try: __import__(m); sys.exit(f'INVARIANT 2 VIOLATION: import {m} succeeded'); \
+                 except ImportError: pass; \
+             print('ISOLATION_GATE_PASS:C4a:' + sys.executable)")"
+          echo "${out}"
+          grep -q "^ISOLATION_GATE_PASS:C4a:" <<< "${out}"
+
+      - name: Push verified quantlab-worker (C4a)
+        id: worker
+        if: steps.meta.outputs.should_push == 'true'
+        run: |
+          docker push "${IMAGE_PREFIX}/quantlab-worker:${{ steps.meta.outputs.tag }}"
+          docker push "${IMAGE_PREFIX}/quantlab-worker:latest"
+          digest="$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE_PREFIX}/quantlab-worker:${{ steps.meta.outputs.tag }}" | awk -F'@' '{print $2}')"
+          if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: failed to resolve pushed digest for quantlab-worker: ${digest}" >&2
+            exit 1
+          fi
+          echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build quantlab-worker-vllm (C4b) locally from verified C4a
         uses: docker/build-push-action@v6
         with:
           context: .
           file: docker/worker-vllm.Dockerfile
-          push: ${{ steps.meta.outputs.should_push == 'true' }}
+          push: false
+          load: true
           build-args: |
             WORKER_BASE_IMAGE=${{ steps.meta.outputs.should_push == 'true' && format('{0}/quantlab-worker@{1}', env.IMAGE_PREFIX, steps.worker.outputs.digest) || format('{0}/quantlab-worker:{1}', env.IMAGE_PREFIX, steps.meta.outputs.tag) }}
           build-contexts: |
@@ -88,3 +114,35 @@ jobs:
             ${{ env.IMAGE_PREFIX }}/quantlab-worker-vllm:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Verify quantlab-worker-vllm (C4b) zero quantlab_pareto* isolation (Invariant 2)
+        run: |
+          out_main="$(docker run --rm --entrypoint /opt/venv/bin/python \
+            "${IMAGE_PREFIX}/quantlab-worker-vllm:${{ steps.meta.outputs.tag }}" -c \
+            "import importlib.util, sys, quantlab_core, quantlab_engine; \
+             bad = [m for m in ('quantlab_pareto', 'quantlab_pareto_core') if importlib.util.find_spec(m) is not None]; \
+             assert not bad, f'INVARIANT 2 VIOLATION: private modules found: {bad}'; \
+             for m in ('quantlab_pareto', 'quantlab_pareto_core'): \
+                 try: __import__(m); sys.exit(f'INVARIANT 2 VIOLATION: import {m} succeeded'); \
+                 except ImportError: pass; \
+             print('ISOLATION_GATE_PASS:C4b_main:' + sys.executable)")"
+          echo "${out_main}"
+          grep -q "^ISOLATION_GATE_PASS:C4b_main:" <<< "${out_main}"
+
+          out_vllm="$(docker run --rm --entrypoint /opt/venv-vllm/bin/python \
+            "${IMAGE_PREFIX}/quantlab-worker-vllm:${{ steps.meta.outputs.tag }}" -c \
+            "import importlib.util, sys, vllm; \
+             bad = [m for m in ('quantlab_pareto', 'quantlab_pareto_core') if importlib.util.find_spec(m) is not None]; \
+             assert not bad, f'INVARIANT 2 VIOLATION: private modules found in vllm venv: {bad}'; \
+             for m in ('quantlab_pareto', 'quantlab_pareto_core'): \
+                 try: __import__(m); sys.exit(f'INVARIANT 2 VIOLATION: import {m} succeeded in vllm venv'); \
+                 except ImportError: pass; \
+             print('ISOLATION_GATE_PASS:C4b_vllm:' + sys.executable)")"
+          echo "${out_vllm}"
+          grep -q "^ISOLATION_GATE_PASS:C4b_vllm:" <<< "${out_vllm}"
+
+      - name: Push verified quantlab-worker-vllm (C4b)
+        if: steps.meta.outputs.should_push == 'true'
+        run: |
+          docker push "${IMAGE_PREFIX}/quantlab-worker-vllm:${{ steps.meta.outputs.tag }}"
+          docker push "${IMAGE_PREFIX}/quantlab-worker-vllm:latest"
