@@ -247,11 +247,13 @@ def test_2_2_c4b_dockerfile_and_workflow_and_runtime_checks(tmp_path: Path, monk
             }
             self.stdout = runtime_vllm._JSON_MARKER + json.dumps(payload)
 
+    from quantlab_engine.scheduler import stage_proc
+
     def _fake_run(cmd: list[str], **_kw: Any) -> _FakeProc:
         captured_cmd[:] = cmd
         return _FakeProc(ppl=10.15)  # 1.5% diff vs 10.0 -> PASS
 
-    monkeypatch.setattr(runtime_vllm.subprocess, "run", _fake_run)
+    monkeypatch.setattr(stage_proc, "run_isolated_subprocess", _fake_run)
     res_pass = runtime_vllm.verify_artifact_with_vllm(
         art_dir,
         calib_prompts=["hello world"],
@@ -266,7 +268,7 @@ def test_2_2_c4b_dockerfile_and_workflow_and_runtime_checks(tmp_path: Path, monk
     assert captured_cmd[5] == "2050"
 
     # > 2% diff on sm_89 must FAIL
-    monkeypatch.setattr(runtime_vllm.subprocess, "run", lambda _cmd, **_kw: _FakeProc(ppl=10.50))
+    monkeypatch.setattr(stage_proc, "run_isolated_subprocess", lambda _cmd, **_kw: _FakeProc(ppl=10.50))
     res_fail = runtime_vllm.verify_artifact_with_vllm(
         art_dir,
         calib_prompts=["hello world"],
@@ -668,8 +670,10 @@ def test_sec24_live_validation_regressions(
             cmd, 0, stdout=f"{runtime_vllm._JSON_MARKER}{json.dumps(payload)}\n", stderr=""
         )
 
+    from quantlab_engine.scheduler import stage_proc
+
     monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True,max_split_size_mb:128")
-    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr(stage_proc, "run_isolated_subprocess", _fake_run)
     rt = runtime_vllm.verify_artifact_with_vllm(
         art_dir,
         calib_prompts=["hello world"],

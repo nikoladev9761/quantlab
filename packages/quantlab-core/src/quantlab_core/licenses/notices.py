@@ -20,13 +20,20 @@ def propagate_license_and_notices(
     written: list[Path] = []
 
     if source_dir.exists() and source_dir.is_dir():
+        root_resolved = source_dir.resolve()
         info = detect_model_license(source_dir)
         for fname in (*info.license_files, *info.notice_files):
             src = source_dir / fname
             dst = dest_dir / fname
-            if src.is_file() and not dst.exists():
-                shutil.copy2(src, dst)
-                written.append(dst)
+            if src.is_symlink() or not src.is_file() or dst.exists():
+                continue
+            try:
+                if not src.resolve().is_relative_to(root_resolved):
+                    continue
+            except OSError:
+                continue
+            shutil.copy2(src, dst)
+            written.append(dst)
 
     if include_lgpl_qt_notice:
         notice_path = dest_dir / "QUANTLAB_NOTICE.txt"

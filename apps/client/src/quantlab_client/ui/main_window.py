@@ -621,6 +621,32 @@ class MainWindow(QMainWindow):
             client_version=self._current_version,
         )
 
+    def _cloud_brain_credentials(self) -> tuple[str, str] | None:
+        """Return (api_base_url, api_key) for Hybrid Cloud-Brain local mode when API key is active."""
+        if self._api_key_state != "active":
+            return None
+        if self._injected_server_client is not None:
+            url = str(self._injected_server_client.api_base_url or "").strip()
+            key = str(self._injected_server_client.api_key or "").strip()
+            return (url, key) if (url and key) else None
+        api_key = (load_api_key() or "").strip()
+        if not api_key:
+            return None
+        return (DEFAULT_API_BASE_URL, api_key)
+
+    def _build_cloud_brain_extra(self, extra: dict | None = None) -> dict:
+        """Attach active Cloud-Brain credentials (or explicit disable) to StartJobRequest.extra."""
+        job_extra = dict(extra or {})
+        cloud_creds = self._cloud_brain_credentials()
+        if cloud_creds is not None:
+            job_extra.setdefault("cloud_brain_api_url", cloud_creds[0])
+            job_extra.setdefault("cloud_brain_api_key", cloud_creds[1])
+            job_extra.setdefault("client_version", self._current_version)
+        else:
+            job_extra.pop("cloud_brain_api_key", None)
+            job_extra["cloud_brain_enabled"] = False
+        return job_extra
+
     def _is_cloud_execution_selected(self) -> bool:
         return (
             self.model_page.execution_mode == "cloud"
@@ -884,10 +910,21 @@ class MainWindow(QMainWindow):
             self.preflight_page.set_probe_running(False, f"15s probe parse error: {exc}")
 
     def _ensure_worker_running(self, source_dir: Path | None, export_dir: Path) -> None:
+        cloud_creds = self._cloud_brain_credentials()
+        worker_env: dict[str, str] | None = None
+        env_passthrough: tuple[str, ...] = ()
+        if cloud_creds is not None:
+            worker_env = {
+                "QUANTLAB_API_URL": cloud_creds[0],
+                "QUANTLAB_API_KEY": cloud_creds[1],
+            }
+            env_passthrough = ("QUANTLAB_API_URL", "QUANTLAB_API_KEY")
         if self.launcher.is_running:
-            if self.launcher.paths_match(source_dir, export_dir):
+            if self.launcher.paths_match(source_dir, export_dir) and self.launcher.env_matches(
+                worker_env
+            ):
                 return
-            # F-07: Restart Docker worker cleanly whenever /source or /export bind mount path changed
+            # F-07 / L-Q3: Restart Docker worker cleanly whenever bind mounts or API key state changed
             self.launcher.shutdown(timeout_s=5.0)
         self._worker_stderr_tail.clear()
         if self._active_outcome is not None:
@@ -909,6 +946,7 @@ class MainWindow(QMainWindow):
                 source_dir=source_dir,
                 export_dir=export_dir,
                 ram_limit_bytes=ram_limit,
+                env_passthrough=env_passthrough,
                 host_status_interval_s=self._host_status_interval_s,
             )
         export_dir.mkdir(parents=True, exist_ok=True)
@@ -919,6 +957,7 @@ class MainWindow(QMainWindow):
             source_dir=source_dir,
             scratch_dir=scratch_ref,
             host_status_interval_s=self._host_status_interval_s,
+            env=worker_env,
         )
         self.launcher.send_hello(self._current_version)
 
@@ -1179,6 +1218,7 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentWidget(self.run_page)
 
         set_windows_sleep_inhibited(True)
+        job_extra = self._build_cloud_brain_extra(extra)
         self.launcher.send_start_job(
             StartJobRequest(
                 job_id=job_id,
@@ -1192,7 +1232,7 @@ class MainWindow(QMainWindow):
                 out_dir=self._container_export_root,
                 limit_per_task=limit_per_task,
                 resume=bool(resume_job_id),
-                extra=dict(extra or {}),
+                extra=job_extra,
             )
         )
         return rec
@@ -1455,6 +1495,7 @@ class MainWindow(QMainWindow):
                 pre_exam_id=rec.pre_exam_id,
                 out_dir=self._container_export_root,
                 resume=True,
+                extra=self._build_cloud_brain_extra(),
             )
         )
 

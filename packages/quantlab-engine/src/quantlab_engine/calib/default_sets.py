@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import os
 import shutil
-import subprocess
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 # Rich multi-domain seed paragraphs used to construct long-form (>=2048 char) diverse offline
 # calibration passages when neither /data/calib_default.txt nor HF wikitext-2-raw-v1 is available.
@@ -420,8 +420,12 @@ def tokenize_texts_with_llama_cpp(
     gguf_model_path: Path,
     *,
     llama_tokenize_bin: Path | None = None,
+    cancel_token: Any | None = None,
+    timeout_s: float | None = 120.0,
 ) -> list[list[int]] | None:
     """Tokenize texts via llama.cpp's llama-tokenize --ids for shared token_ids (§3.1)."""
+    from quantlab_engine.scheduler.stage_proc import StageExecutionError, run_isolated_subprocess
+
     bin_path = llama_tokenize_bin
     if bin_path is None:
         llama_dir = Path(os.environ.get("QUANTLAB_LLAMA_DIR", "/opt/llama.cpp"))
@@ -436,13 +440,13 @@ def tokenize_texts_with_llama_cpp(
 
     out: list[list[int]] = []
     for txt in texts:
-        proc = subprocess.run(
-            [str(bin_path), "-m", str(gguf_model_path), "--ids", "--no-bos", "-p", txt],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0:
+        try:
+            proc = run_isolated_subprocess(
+                [str(bin_path), "-m", str(gguf_model_path), "--ids", "--no-bos", "-p", txt],
+                cancel_token=cancel_token,
+                timeout_s=timeout_s,
+            )
+        except StageExecutionError:
             return None
         # llama-tokenize --ids prints "[id1, id2, ...]" on stdout
         raw = proc.stdout.strip()

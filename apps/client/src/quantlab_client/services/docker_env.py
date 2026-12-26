@@ -333,6 +333,7 @@ def build_docker_serve_cmd(
     ram_limit_bytes: int,
     shm_bytes: int | None = None,
     extra_mounts: Sequence[tuple[str, str, str]] = (),
+    env_passthrough: Sequence[str] = (),
     host_status_interval_s: float = 30.0,
     stop_timeout_s: int = STOP_TIMEOUT_SECONDS,
 ) -> list[str]:
@@ -368,6 +369,12 @@ def build_docker_serve_cmd(
     for host_src, container_dst, mode in extra_mounts:
         suffix = f":{mode}" if mode else ""
         cmd.extend(["-v", f"{host_src}:{container_dst}{suffix}"])
+
+    # Pass only environment variable names (never -e KEY=VALUE) so secrets never appear in argv/ps
+    for env_name in env_passthrough:
+        clean_name = str(env_name).strip()
+        if clean_name and "=" not in clean_name:
+            cmd.extend(["-e", clean_name])
 
     cmd.extend(
         [

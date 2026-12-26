@@ -288,7 +288,12 @@ class PipelineRunner:
             def _eval_base(widen_offload: bool) -> dict[str, list[PerItemOutcome]]:
                 if widen_offload:
                     self.daemon.extra_cpu_offload_fraction = min(1.0, orig_offload + 0.20)
-                return self.daemon.evaluate_baseline(model_source, topo, missing, limit=limit)
+                else:
+                    self.daemon.extra_cpu_offload_fraction = orig_offload
+                try:
+                    return self.daemon.evaluate_baseline(model_source, topo, missing, limit=limit)
+                finally:
+                    self.daemon.extra_cpu_offload_fraction = orig_offload
 
             evaluated = run_with_gpu_oom_retry(_eval_base, max_retries=1, cancel_token=cancel_token)
             uncached_mmlu_set = set(uncached_mmlu_subjects)
@@ -809,54 +814,29 @@ class PipelineRunner:
                                 if cancel_token is not None:
                                     cancel_token.check()
                                 eff_budget.require_budget(_node.stage_id)
-                                orig_offload = float(
-                                    getattr(self.daemon, "extra_cpu_offload_fraction", 0.0)
+                                return self._execute_track(
+                                    job=job,
+                                    topo=topo,
+                                    assets=assets,
+                                    suite_tasks=suite_tasks,
+                                    baseline_items=baseline_items,
+                                    gate_policy=gate_policy,
+                                    strat_ctx=strat_ctx,
+                                    track=track_map[_cid],
+                                    codec=self.codecs[_cid],
+                                    limit_per_task=eff_limit,
+                                    force_digest_handle=force_digest_handle,
+                                    resamples=resamples,
+                                    enable_runtime_check=enable_runtime_check,
+                                    job_res=job_res,
+                                    cancel_token=cancel_token,
+                                    budget=eff_budget,
+                                    event_callback=_emit,
+                                    state_lock=state_lock,
+                                    allow_async_publish=(
+                                        len(tracks) > 1 or bool(extra_cpu_stages)
+                                    ),
                                 )
-                                deferred_box: list[
-                                    tuple[StageNode, Callable[[], None], Callable[[], None]]
-                                ] = []
-
-                                def _run_track(widen_offload: bool) -> None:
-                                    if widen_offload:
-                                        # §6.2 & docker-guide.md L469: ONLY widen CPU offload on E_GPU_OOM
-                                        self.daemon.extra_cpu_offload_fraction = min(
-                                            1.0, orig_offload + 0.20
-                                        )
-                                    else:
-                                        self.daemon.extra_cpu_offload_fraction = orig_offload
-                                    try:
-                                        deferred = self._execute_track(
-                                            job=job,
-                                            topo=topo,
-                                            assets=assets,
-                                            suite_tasks=suite_tasks,
-                                            baseline_items=baseline_items,
-                                            gate_policy=gate_policy,
-                                            strat_ctx=strat_ctx,
-                                            track=track_map[_cid],
-                                            codec=self.codecs[_cid],
-                                            limit_per_task=eff_limit,
-                                            force_digest_handle=force_digest_handle or widen_offload,
-                                            resamples=resamples,
-                                            enable_runtime_check=enable_runtime_check,
-                                            job_res=job_res,
-                                            cancel_token=cancel_token,
-                                            budget=eff_budget,
-                                            event_callback=_emit,
-                                            state_lock=state_lock,
-                                            allow_async_publish=(
-                                                len(tracks) > 1 or bool(extra_cpu_stages)
-                                            ),
-                                        )
-                                        if deferred is not None:
-                                            deferred_box.append(deferred)
-                                    finally:
-                                        self.daemon.extra_cpu_offload_fraction = orig_offload
-
-                                run_with_gpu_oom_retry(
-                                    _run_track, max_retries=1, cancel_token=cancel_token
-                                )
-                                return deferred_box[-1] if deferred_box else None
 
                             fut = pool.submit(_exec_gpu_track)
                             in_flight[fut] = (node, t_stage, track_pred)
@@ -1028,75 +1008,114 @@ class PipelineRunner:
                     if live_ram < est_cand + eval_est + int(1.8 * 1024**3):
                         dyn_force_digest = True
 
-            stage_ctx = StageContext(
-                job_id=job.job_id,
-                candidate_id=cand_id,
-                work_dir=work_root / job.job_id / cand_id,
-                source_dir=Path(topo.source_path),
-                hardware=self.hardware,
-                persistence=job.persistence,
-                test_mode=job.test_mode,
-                metadata={
-                    "topology": topo,
-                    "force_digest_handle": dyn_force_digest,
-                    "data_dir": self.scratch_root,
-                    **job.extra,
-                },
-            )
-
-            handle = codec.quantize(recipe, assets, job.persistence, stage_ctx)
-            ownership_transferred = False
-            try:
+            def _futility_cb(
+                _idx: int, label: str, collected: dict[str, list[PerItemOutcome]]
+            ) -> bool:
                 if cancel_token is not None:
                     cancel_token.check()
-                screens = tuple(codec.run_cheap_screens(handle, assets, stage_ctx))
+                if gate_policy.floor_task is None:
+                    return False
+                # Check futility across the target task or all accumulated tasks in a cumulative block
+                check_tasks = [label] if label in collected else list(suite_tasks)
+                for tname in check_tasks:
+                    b_list = baseline_items.get(tname, ())
+                    c_list = collected.get(tname, ())
+                    if not b_list or not c_list:
+                        continue
+                    c_map = {(it.doc_id, it.prompt_sha256_64): it for it in c_list}
+                    aligned_b = [b for b in b_list if (b.doc_id, b.prompt_sha256_64) in c_map]
+                    aligned_c = [c_map[(b.doc_id, b.prompt_sha256_64)] for b in aligned_b]
+                    if len(aligned_b) < 30:
+                        continue
+                    part = partition_task_outcomes(aligned_b, task_id=tname)
+                    sc_set = set(part.all_scoring_indices)
+                    scored_pairs = [
+                        (aligned_b[i].correct, aligned_c[i].correct)
+                        for i in range(len(aligned_b))
+                        if i in sc_set or len(aligned_b) == len(c_list)
+                    ]
+                    if len(scored_pairs) < 20:
+                        continue
+                    futile, _ = check_block_futility(
+                        [p[0] for p in scored_pairs],
+                        [p[1] for p in scored_pairs],
+                        floor=gate_policy.floor_task,
+                    )
+                    if futile:
+                        return True
+                return False
 
-                def _futility_cb(
-                    _idx: int, label: str, collected: dict[str, list[PerItemOutcome]]
-                ) -> bool:
+            # Scope E_GPU_OOM offload-widening retry (+0.20 offload, force_digest_handle=True,
+            # never shrinking candidate batch schedule) strictly to this single candidate (§6.2).
+            orig_offload = float(getattr(self.daemon, "extra_cpu_offload_fraction", 0.0))
+
+            def _run_candidate_attempt(
+                widen_offload: bool,
+                *,
+                _orig_offload: float = orig_offload,
+                _cand_id: str = cand_id,
+                _dyn_force_digest: bool = dyn_force_digest,
+                _recipe: Any = recipe,
+            ) -> tuple[
+                StageContext,
+                Any,
+                tuple[Any, ...],
+                dict[str, list[PerItemOutcome]],
+                str | None,
+            ]:
+                if widen_offload:
+                    self.daemon.extra_cpu_offload_fraction = min(1.0, _orig_offload + 0.20)
+                else:
+                    self.daemon.extra_cpu_offload_fraction = _orig_offload
+                attempt_ctx = StageContext(
+                    job_id=job.job_id,
+                    candidate_id=_cand_id,
+                    work_dir=work_root / job.job_id / _cand_id,
+                    source_dir=Path(topo.source_path),
+                    hardware=self.hardware,
+                    persistence=job.persistence,
+                    test_mode=job.test_mode,
+                    metadata={
+                        "topology": topo,
+                        "force_digest_handle": _dyn_force_digest or widen_offload,
+                        "data_dir": self.scratch_root,
+                        "cancel_token": cancel_token,
+                        **job.extra,
+                    },
+                )
+                attempt_handle: Any = None
+                try:
+                    attempt_handle = codec.quantize(_recipe, assets, job.persistence, attempt_ctx)
                     if cancel_token is not None:
                         cancel_token.check()
-                    if gate_policy.floor_task is None:
-                        return False
-                    # Check futility across the target task or all accumulated tasks in a cumulative block
-                    check_tasks = [label] if label in collected else list(suite_tasks)
-                    for tname in check_tasks:
-                        b_list = baseline_items.get(tname, ())
-                        c_list = collected.get(tname, ())
-                        if not b_list or not c_list:
-                            continue
-                        c_map = {(it.doc_id, it.prompt_sha256_64): it for it in c_list}
-                        aligned_b = [b for b in b_list if (b.doc_id, b.prompt_sha256_64) in c_map]
-                        aligned_c = [c_map[(b.doc_id, b.prompt_sha256_64)] for b in aligned_b]
-                        if len(aligned_b) < 30:
-                            continue
-                        part = partition_task_outcomes(aligned_b, task_id=tname)
-                        sc_set = set(part.all_scoring_indices)
-                        scored_pairs = [
-                            (aligned_b[i].correct, aligned_c[i].correct)
-                            for i in range(len(aligned_b))
-                            if i in sc_set or len(aligned_b) == len(c_list)
-                        ]
-                        if len(scored_pairs) < 20:
-                            continue
-                        futile, _ = check_block_futility(
-                            [p[0] for p in scored_pairs],
-                            [p[1] for p in scored_pairs],
-                            floor=gate_policy.floor_task,
-                        )
-                        if futile:
-                            return True
-                    return False
+                    attempt_screens = tuple(codec.run_cheap_screens(attempt_handle, assets, attempt_ctx))
+                    attempt_items, attempt_aborted = self.daemon.evaluate_candidate(
+                        codec,
+                        attempt_handle,
+                        topo,
+                        suite_tasks,
+                        baseline_items,
+                        futility_callback=_futility_cb,
+                        limit=limit_per_task,
+                    )
+                    return attempt_ctx, attempt_handle, attempt_screens, attempt_items, attempt_aborted
+                except BaseException:
+                    if attempt_handle is not None:
+                        if hasattr(codec, "release_quantized"):
+                            codec.release_quantized(attempt_handle)
+                        if isinstance(attempt_handle, ShmBufferHandle) and attempt_handle.shm_dir.exists():
+                            shutil.rmtree(attempt_handle.shm_dir, ignore_errors=True)
+                    if attempt_ctx.work_dir.exists():
+                        shutil.rmtree(attempt_ctx.work_dir, ignore_errors=True)
+                    raise
+                finally:
+                    self.daemon.extra_cpu_offload_fraction = _orig_offload
 
-                cand_items, aborted_after = self.daemon.evaluate_candidate(
-                    codec,
-                    handle,
-                    topo,
-                    suite_tasks,
-                    baseline_items,
-                    futility_callback=_futility_cb,
-                    limit=limit_per_task,
-                )
+            stage_ctx, handle, screens, cand_items, aborted_after = run_with_gpu_oom_retry(
+                _run_candidate_attempt, max_retries=1, cancel_token=cancel_token
+            )
+            ownership_transferred = False
+            try:
                 decision: GateDecision = evaluate_gate(
                     recipe=recipe,
                     policy=gate_policy,
@@ -1168,6 +1187,7 @@ class PipelineRunner:
                         _art_id: str = art_id,
                         _decision: GateDecision = decision,
                         _pre_rt: RuntimeCheckResult | None = None,
+                        _base_offload: float = orig_offload,
                     ) -> None:
                         rt_box: list[RuntimeCheckResult] = []
                         if _pre_rt is not None:
@@ -1176,8 +1196,23 @@ class PipelineRunner:
                                 (lambda _d, _r=_pre_rt: _r) if enable_runtime_check else None
                             )
                         elif enable_runtime_check:
-                            def _verify_staged(stage_dir: Path) -> RuntimeCheckResult:
-                                rt_res = codec.verify_runtime(stage_dir, self.hardware, _stage_ctx)
+                            def _verify_staged(
+                                stage_dir: Path,
+                                _ctx: StageContext = _stage_ctx,
+                                _off: float = _base_offload,
+                            ) -> RuntimeCheckResult:
+                                def _run_rt(widen_offload: bool) -> RuntimeCheckResult:
+                                    self.daemon.extra_cpu_offload_fraction = (
+                                        min(1.0, _off + 0.20) if widen_offload else _off
+                                    )
+                                    try:
+                                        return codec.verify_runtime(stage_dir, self.hardware, _ctx)
+                                    finally:
+                                        self.daemon.extra_cpu_offload_fraction = _off
+
+                                rt_res = run_with_gpu_oom_retry(
+                                    _run_rt, max_retries=1, cancel_token=cancel_token
+                                )
                                 rt_box.append(rt_res)
                                 return rt_res
 

@@ -7,7 +7,6 @@ import math
 import os
 import re
 import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -71,8 +70,11 @@ def run_llama_bench(
     n_gen: int = 32,
     repetitions: int = 1,
     timeout_s: int = 120,
+    cancel_token: Any | None = None,
 ) -> dict[str, Any]:
     """Run llama-bench speed check with V_use-bounded -ngl and parse pp/tg throughput."""
+    from quantlab_engine.scheduler.stage_proc import StageExecutionError, run_isolated_subprocess
+
     bench_bin = _resolve_llama_binary("llama-bench")
     if bench_bin is None:
         return {"available": False, "passed": True, "pp_tps": None, "tg_tps": None, "details": "llama-bench absent"}
@@ -93,14 +95,15 @@ def run_llama_bench(
         "-o",
         "json",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
-    if proc.returncode != 0:
+    try:
+        proc = run_isolated_subprocess(cmd, cancel_token=cancel_token, timeout_s=float(timeout_s))
+    except StageExecutionError as exc:
         return {
             "available": True,
             "passed": False,
             "pp_tps": None,
             "tg_tps": None,
-            "details": f"llama-bench failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[-240:]}",
+            "details": f"llama-bench failed ({exc.error_code}, rc={exc.returncode}): {exc.detail[-240:]}",
         }
     pp_tps: float | None = None
     tg_tps: float | None = None
@@ -150,8 +153,15 @@ def run_llama_perplexity(
     reference_nll: float | None = None,
     max_delta_nll: float = DEFAULT_MAX_DELTA_NLL,
     run_bench: bool = True,
+    cancel_token: Any | None = None,
 ) -> RuntimeCheckResult:
     """Run llama.cpp llama-perplexity (fail-closed) on wiki.test.raw + ΔNLL + llama-bench (§3.4)."""
+    from quantlab_engine.scheduler.stage_proc import (
+        E_GPU_OOM,
+        StageExecutionError,
+        run_isolated_subprocess,
+    )
+
     ppl_bin = _resolve_llama_binary("llama-perplexity")
     if ppl_bin is None:
         return RuntimeCheckResult(
@@ -180,14 +190,25 @@ def run_llama_perplexity(
             "-ngl",
             str(ngl),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
-        combined = proc.stdout + "\n" + proc.stderr
-        m = _PPL_RE.search(combined)
-        if proc.returncode != 0 or m is None:
+        try:
+            proc = run_isolated_subprocess(cmd, cancel_token=cancel_token, timeout_s=float(timeout_s))
+        except StageExecutionError as exc:
+            if exc.error_code == E_GPU_OOM:
+                raise
             return RuntimeCheckResult(
                 passed=False,
                 metric_name="llama_perplexity_exit",
-                value=float(proc.returncode if proc.returncode != 0 else -1),
+                value=float(exc.returncode if exc.returncode is not None else -1),
+                threshold=0.0,
+                details=f"llama-perplexity failed ({exc.error_code}, rc={exc.returncode}, ngl={ngl}): {exc.detail[-400:]}",
+            )
+        combined = proc.stdout + "\n" + proc.stderr
+        m = _PPL_RE.search(combined)
+        if m is None:
+            return RuntimeCheckResult(
+                passed=False,
+                metric_name="llama_perplexity_exit",
+                value=-1.0,
                 threshold=0.0,
                 details=f"llama-perplexity failed (rc={proc.returncode}, ngl={ngl}): {combined[-400:]}",
             )
@@ -210,7 +231,13 @@ def run_llama_perplexity(
 
         bench_info: dict[str, Any] = {"available": False, "passed": True, "details": "skipped"}
         if run_bench:
-            bench_info = run_llama_bench(gguf_path, hw, topo, timeout_s=min(120, timeout_s))
+            bench_info = run_llama_bench(
+                gguf_path,
+                hw,
+                topo,
+                timeout_s=min(120, timeout_s),
+                cancel_token=cancel_token,
+            )
 
         passed = delta_ok and bool(bench_info["passed"])
         if delta_nll is not None:

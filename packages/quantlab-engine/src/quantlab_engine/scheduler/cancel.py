@@ -156,7 +156,18 @@ def _terminate_proc_group(proc: subprocess.Popen[bytes] | subprocess.Popen[str])
             except OSError:
                 proc.terminate()
         else:
-            proc.terminate()
+            # On Windows, terminate the entire process tree so grandchildren don't hold pipes open
+            try:
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except (OSError, subprocess.SubprocessError):
+                proc.terminate()
         try:
             proc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:

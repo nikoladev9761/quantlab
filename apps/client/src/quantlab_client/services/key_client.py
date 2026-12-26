@@ -133,13 +133,27 @@ def delete_api_key() -> None:
         keyring.delete_password(KEYRING_SERVICE, KEYRING_USER)
 
 
-def verify_key_soft(api_base_url: str, api_key: str, *, timeout_s: float = 5.0) -> KeyVerifyResult:
+def verify_key_soft(
+    api_base_url: str,
+    api_key: str,
+    *,
+    timeout_s: float = 5.0,
+    client_version: str | None = None,
+) -> KeyVerifyResult:
     """Soft key verification allowing offline local execution when server unreachable."""
     url = api_base_url.rstrip("/") + "/v1/keys/verify"
+    eff_ver = (client_version or "").strip()
+    if not eff_ver:
+        from quantlab_client import get_app_version
+
+        eff_ver = get_app_version()
     try:
+        headers = {"Authorization": f"Bearer {api_key}"}
+        if eff_ver:
+            headers["X-QuantLab-Client-Version"] = eff_ver
         resp = httpx.post(
             url,
-            headers={"Authorization": f"Bearer {api_key}"},
+            headers=headers,
             timeout=timeout_s,
         )
         if resp.status_code == 200:

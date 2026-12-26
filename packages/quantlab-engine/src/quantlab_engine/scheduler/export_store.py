@@ -26,7 +26,11 @@ from quantlab_core.ir import (
     RuntimeCheckResult,
     SealedArtifact,
 )
-from quantlab_core.licenses import detect_model_license, propagate_license_and_notices
+from quantlab_core.licenses import (
+    detect_model_license,
+    is_license_allowlisted,
+    propagate_license_and_notices,
+)
 from quantlab_core.ports import ArtifactStore, QuantCodec, RawCandidateHandle, StageContext
 from quantlab_core.report import (
     build_reproduce_command,
@@ -326,7 +330,28 @@ class LocalExportStore(ArtifactStore):
             items_gz_path = staging_dir / "items" / "candidate.jsonl.gz"
             write_distilled_items_gz(items_gz_path, candidate_items)
 
-            # 3. Compute sorted SHA-256 manifest for all artifact files inside staging_dir
+            # 2b. Detect license & propagate LICENSE/NOTICE files BEFORE hashing file_sha256 (§1.4, §4.2)
+            src_dir = Path(topology.source_path)
+            lic_info = detect_model_license(src_dir)
+            lic_allowlisted = bool(lic_info.allowlisted and is_license_allowlisted(lic_info.spdx_id))
+            propagate_license_and_notices(src_dir, staging_dir, include_lgpl_qt_notice=False)
+
+            report_warnings: list[dict[str, Any]] = []
+            if not lic_allowlisted:
+                report_warnings.append(
+                    {
+                        "code": "license_not_allowlisted",
+                        "spdx_id": lic_info.spdx_id,
+                        "allowlisted": False,
+                        "source": lic_info.source,
+                        "message": (
+                            f"Model license '{lic_info.spdx_id}' (source: {lic_info.source}) "
+                            "is not in the QuantLab SPDX allowlist."
+                        ),
+                    }
+                )
+
+            # 3. Compute sorted SHA-256 manifest for all artifact files (including LICENSE/NOTICE) inside staging_dir
             file_sha256: dict[str, str] = {}
             total_bytes = 0
             for fp in sorted(staging_dir.rglob("*")):
@@ -334,6 +359,7 @@ class LocalExportStore(ArtifactStore):
                     "report.json",
                     "report.md",
                     "REPRODUCE.md",
+                    "MODEL_CARD.md",
                     "ARTIFACT_VERIFIED.json",
                 ):
                     rel = fp.relative_to(staging_dir).as_posix()
@@ -361,6 +387,13 @@ class LocalExportStore(ArtifactStore):
                     "transform": asdict(recipe.transform) if recipe.transform else None,
                     "calibration": asdict(recipe.calibration) if recipe.calibration else None,
                     "rationale": recipe.rationale,
+                    "license": {
+                        "spdx_id": lic_info.spdx_id,
+                        "allowlisted": lic_allowlisted,
+                        "source": lic_info.source,
+                        "license_files": list(lic_info.license_files),
+                        "notice_files": list(lic_info.notice_files),
+                    },
                 },
                 user_topics=tuple(gate_policy.user_topics),  # type: ignore[arg-type]
                 gate_policy=asdict(gate_policy),
@@ -371,6 +404,7 @@ class LocalExportStore(ArtifactStore):
                 eval_mode="hf-ref-v2",
                 attestation_scope="local_self_reported",
                 reproduce_cmd=repro_cmd,
+                warnings=tuple(report_warnings),
             ).with_digest()
 
             atomic_write_text_with_retry(
@@ -395,15 +429,19 @@ class LocalExportStore(ArtifactStore):
                     reproduce_cmd=repro_cmd,
                 ),
             )
-            src_dir = Path(topology.source_path)
-            lic_info = detect_model_license(src_dir)
-            propagate_license_and_notices(src_dir, staging_dir, include_lgpl_qt_notice=False)
+            model_card_path = staging_dir / "MODEL_CARD.md"
             atomic_write_text_with_retry(
-                staging_dir / "MODEL_CARD.md",
+                model_card_path,
                 render_model_card(report, license_spdx=lic_info.spdx_id),
             )
 
-            # 4. Atomic staging rename with Defender backoff, then fsync seal ARTIFACT_VERIFIED.json LAST
+            # 4. Include MODEL_CARD.md (+ already-hashed LICENSE/NOTICE) in ARTIFACT_VERIFIED.json manifest
+            verified_file_sha256 = dict(file_sha256)
+            verified_file_sha256["MODEL_CARD.md"] = sha256_file_dontneed(model_card_path)
+            verified_file_sha256 = dict(sorted(verified_file_sha256.items()))
+            verified_total_bytes = total_bytes + model_card_path.stat().st_size
+
+            # Atomic staging rename with Defender backoff, then fsync seal ARTIFACT_VERIFIED.json LAST
             verified_path = final_dir / "ARTIFACT_VERIFIED.json"
             verified_payload = {
                 "job_id": job_id,
@@ -411,8 +449,8 @@ class LocalExportStore(ArtifactStore):
                 "codec_id": codec.codec_id,
                 "variant_id": recipe.variant_id,
                 "report_sha256": report.report_sha256,
-                "total_bytes": total_bytes,
-                "file_sha256": file_sha256,
+                "total_bytes": verified_total_bytes,
+                "file_sha256": verified_file_sha256,
             }
             with _get_final_dir_lock(final_resolved):
                 if final_dir.exists():
@@ -430,8 +468,8 @@ class LocalExportStore(ArtifactStore):
                     codec_id=codec.codec_id,
                     variant_id=recipe.variant_id,
                     artifact_dir=str(final_dir),
-                    total_bytes=total_bytes,
-                    file_sha256=file_sha256,
+                    total_bytes=verified_total_bytes,
+                    file_sha256=verified_file_sha256,
                     gate_decision=decision,
                     report_path=str(final_dir / "report.json"),
                     reproduce_path=str(final_dir / "REPRODUCE.md"),

@@ -142,6 +142,7 @@ class Report:
     report_sha256: str = ""
     signature: SignatureBlock | None = None
     schema_version: str = "2.5"
+    warnings: tuple[dict[str, Any], ...] = ()
 
     def canonical_unsigned_bytes(self) -> bytes:
         """Canonical JSON of unsigned fields used for report_sha256 and Ed25519 certs."""
@@ -173,4 +174,5 @@ class Report:
             report_sha256=digest,
             signature=self.signature,
             schema_version=self.schema_version,
+            warnings=self.warnings,
         )

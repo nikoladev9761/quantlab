@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import queue
+import re
 import shutil
 import sys
 import threading
 import time
-from collections.abc import Callable
-from dataclasses import asdict
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, is_dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO
 
@@ -42,6 +44,60 @@ if TYPE_CHECKING:
     from quantlab_engine.scheduler.dag_runner import PipelineRunner
 
 MIN_SAFE_DISK_FREE_BYTES = 5 * 1024**3
+_SENSITIVE_EXTRA_KEYS_LOWER = frozenset(
+    {
+        "cloud_brain_api_key",
+        "cloud_brain_api_url",
+        "cloud_brain_enabled",
+        "quantlab_api_key",
+        "api_key",
+        "authorization",
+        "bearer_token",
+    }
+)
+_KEY_TOKEN_RE = re.compile(r"ql_live_[A-Za-z0-9_.-]+")
+
+
+def _redact_secret(text: str, secret: str | None = None) -> str:
+    out = text
+    if secret:
+        out = out.replace(secret, "[REDACTED]")
+    return _KEY_TOKEN_RE.sub("[REDACTED]", out)
+
+
+def _sanitize_extra(obj: Any) -> Any:
+    """Recursively strip sensitive credential keys (case-insensitive) from extra payloads."""
+    if isinstance(obj, Mapping):
+        clean: dict[str, Any] = {}
+        for k, v in obj.items():
+            kl = str(k).strip().lower()
+            if kl in _SENSITIVE_EXTRA_KEYS_LOWER or kl.endswith(("_api_key", "_secret")):
+                continue
+            clean[str(k)] = _sanitize_extra(v)
+        return clean
+    if isinstance(obj, list):
+        return [_sanitize_extra(x) for x in obj]
+    if isinstance(obj, tuple):
+        return tuple(_sanitize_extra(x) for x in obj)
+    return obj
+
+
+def _redact_event(event: Any, secret: str | None) -> Any:
+    """Return event with sensitive key material scrubbed from error/detail string fields."""
+    updates: dict[str, Any] = {}
+    for fname in ("message", "error_detail"):
+        val = getattr(event, fname, None)
+        if isinstance(val, str) and val:
+            red = _redact_secret(val, secret)
+            if red != val:
+                updates[fname] = red
+    if not updates:
+        return event
+    if hasattr(event, "model_copy"):
+        return event.model_copy(update=updates)
+    if is_dataclass(event):
+        return replace(event, **updates)
+    return event
 
 
 class StdioJobServer:
@@ -68,6 +124,7 @@ class StdioJobServer:
         self.host_status_interval_s = max(0.05, float(host_status_interval_s))
         self._api_base_url = (api_base_url or "").strip() or None
         self._api_key = (api_key or "").strip() or None
+        self._client_version: str = __version__
         self._runner_factory = runner_factory or self._default_runner_factory
         self._exam_runner_factory = exam_runner_factory or self._default_exam_runner_factory
 
@@ -103,11 +160,12 @@ class StdioJobServer:
             return out
 
     def _resolve_solver(self, extra: dict[str, Any] | None = None) -> Any:
-        import os
-
         from quantlab_engine.solvers import CloudBrainSolverProxy, WeightedLadderSolver
 
         ex = extra or {}
+        fallback = WeightedLadderSolver()
+        if ex.get("cloud_brain_enabled") is False:
+            return fallback
         api_url = str(
             ex.get("cloud_brain_api_url")
             or self._api_base_url
@@ -118,13 +176,14 @@ class StdioJobServer:
             or self._api_key
             or os.environ.get("QUANTLAB_API_KEY", "")
         ).strip()
-        fallback = WeightedLadderSolver()
+        with self._state_lock:
+            eff_client_ver = str(ex.get("client_version") or self._client_version or __version__).strip()
         if api_url and api_key:
             return CloudBrainSolverProxy(
                 api_base_url=api_url,
                 api_key=api_key,
                 fallback_solver=fallback,
-                client_version=__version__,
+                client_version=eff_client_ver or __version__,
             )
         return fallback
 
@@ -221,10 +280,20 @@ class StdioJobServer:
                 try:
                     msg = decode_client_message(raw_line)
                 except ProtocolError as exc:
-                    self._emit(ErrorEvent(code="E_PROTOCOL", message=str(exc), fatal=False))
+                    env_secret = self._api_key or os.environ.get("QUANTLAB_API_KEY", "").strip() or None
+                    self._emit(
+                        ErrorEvent(
+                            code="E_PROTOCOL",
+                            message=_redact_secret(str(exc), env_secret),
+                            fatal=False,
+                        )
+                    )
                     continue
 
                 if isinstance(msg, HelloRequest):
+                    if msg.client_version and msg.client_version.strip():
+                        with self._state_lock:
+                            self._client_version = msg.client_version.strip()
                     runner = self._get_runner()
                     exp_free, scr_free, ram_avail = self._probe_disk_and_ram()
                     self._emit(
@@ -295,8 +364,14 @@ class StdioJobServer:
     def _handle_start_job(self, req: StartJobRequest) -> None:
         t0 = time.monotonic()
         runner = self._get_runner()
-        if req.extra.get("cloud_brain_api_url") and req.extra.get("cloud_brain_api_key"):
-            runner.solver = self._resolve_solver(req.extra)
+        raw_extra = dict(req.extra or {})
+        active_api_key = str(
+            raw_extra.get("cloud_brain_api_key")
+            or self._api_key
+            or os.environ.get("QUANTLAB_API_KEY", "")
+        ).strip() or None
+        runner.solver = self._resolve_solver(raw_extra)
+        sanitized_extra = _sanitize_extra(raw_extra)
         with self._state_lock:
             cancel_tok = self._job_cancels.get(req.job_id)
             if cancel_tok is None:
@@ -319,7 +394,7 @@ class StdioJobServer:
                 test_mode=req.test_mode,
                 publish=req.publish,
                 out_dir=req.out_dir,
-                extra=dict(req.extra),
+                extra=sanitized_extra,
             )
             policy = GatePolicy(
                 threshold_avg=req.threshold_avg,
@@ -329,30 +404,39 @@ class StdioJobServer:
                 test_mode=req.test_mode,
                 publish=req.publish,
             )
+
+            def _redacting_emit(ev: Any) -> None:
+                self._emit(_redact_event(ev, active_api_key))
+
             res = runner.run_job(
                 job,
                 policy,
                 limit_per_task=req.limit_per_task,
                 resume=req.resume,
                 cancel_token=cancel_tok,
-                event_callback=self._emit,
+                event_callback=_redacting_emit,
                 run_probe=req.run_probe,
             )
+            redacted_errors = {
+                k: _redact_secret(str(v), active_api_key)
+                for k, v in res.track_errors.items()
+            }
             self._emit(
                 JobFinishedEvent(
                     job_id=req.job_id,
                     status=res.status,  # type: ignore[arg-type]
                     sealed_artifacts=[asdict(a) for a in res.sealed_artifacts],
-                    track_errors=res.track_errors,
+                    track_errors=redacted_errors,
                     elapsed_seconds=round(time.monotonic() - t0, 3),
                 )
             )
         except Exception as exc:  # noqa: BLE001 - worker stdio RPC isolation boundary
             err_code = classify_stage_exception(exc)
+            safe_msg = _redact_secret(str(exc), active_api_key)
             self._emit(
                 ErrorEvent(
                     code=err_code,
-                    message=str(exc),
+                    message=safe_msg,
                     job_id=req.job_id,
                     fatal=False,
                 )
@@ -362,7 +446,7 @@ class StdioJobServer:
                     job_id=req.job_id,
                     status="CANCELLED" if cancel_tok.is_cancelled else "FAILED",
                     sealed_artifacts=[],
-                    track_errors={"job": f"{err_code}: {exc}"},
+                    track_errors={"job": f"{err_code}: {safe_msg}"},
                     elapsed_seconds=round(time.monotonic() - t0, 3),
                 )
             )
@@ -411,10 +495,11 @@ class StdioJobServer:
                 )
             )
         except Exception as exc:  # noqa: BLE001 - worker stdio RPC isolation boundary
+            env_secret = self._api_key or os.environ.get("QUANTLAB_API_KEY", "").strip() or None
             self._emit(
                 ErrorEvent(
                     code=E_TOOL_FAILED,
-                    message=f"Exam failed: {exc}",
+                    message=f"Exam failed: {_redact_secret(str(exc), env_secret)}",
                     job_id=req.request_id,
                     fatal=False,
                 )

@@ -34,5 +34,12 @@ def render_report_markdown(report: Report) -> str:
             f"{row['floor']:.2f} | {status_str} |"
         )
 
+    if report.warnings:
+        lines.extend(["", "## Warnings", ""])
+        for warn in report.warnings:
+            w_code = str(warn.get("code", "warning"))
+            w_msg = str(warn.get("message", ""))
+            lines.append(f"- **`{w_code}`**: {w_msg}")
+
     lines.extend(["", "## Reproduce", "", "```bash", report.reproduce_cmd or f"quantlab eval-candidate --artifact {report.artifact_id}", "```", ""])
     return "\n".join(lines)

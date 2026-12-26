@@ -690,6 +690,7 @@ class GGUFCodec(QuantCodec):
                     imatrix=imatrix_path,
                     tensor_types=tensor_types or None,
                     test_mode=ctx.test_mode,
+                    cancel_token=ctx.metadata.get("cancel_token"),
                 )
                 file_sha = sha256_file_dontneed(out_gguf)
                 return ShmBufferHandle(
@@ -711,6 +712,7 @@ class GGUFCodec(QuantCodec):
                 imatrix=imatrix_path,
                 tensor_types=tensor_types or None,
                 test_mode=ctx.test_mode,
+                cancel_token=ctx.metadata.get("cancel_token"),
             )
             return out_dir
         finally:
@@ -1068,6 +1070,7 @@ class GGUFCodec(QuantCodec):
                 output_tensor_type=out_t_type,
                 token_embedding_type=tok_emb_type,
                 test_mode=ctx.test_mode,
+                cancel_token=ctx.metadata.get("cancel_token"),
             )
             assert_gguf_matches_digests(part_gguf, candidate.per_tensor_compressed_sha256)
             os_replace_with_retry(part_gguf, final_gguf)
@@ -1108,7 +1111,11 @@ class GGUFCodec(QuantCodec):
                 )
                 from quantlab_engine.eval_daemon.offload_planner import plan_eval_offload
 
-                llama_toks = tokenize_texts_with_llama_cpp([probe_text], gguf_path)
+                llama_toks = tokenize_texts_with_llama_cpp(
+                    [probe_text],
+                    gguf_path,
+                    cancel_token=ctx.metadata.get("cancel_token"),
+                )
                 if llama_toks and llama_toks[0]:
                     all_ids = [int(t) for t in llama_toks[0]]
                 else:
@@ -1173,4 +1180,5 @@ class GGUFCodec(QuantCodec):
             data_dir=data_dir,
             reference_nll=ref_nll,
             run_bench=True,
+            cancel_token=ctx.metadata.get("cancel_token"),
         )

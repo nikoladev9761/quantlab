@@ -7,7 +7,6 @@ import json
 import os
 import shutil
 import struct
-import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -346,6 +345,8 @@ def stream_quantize_gguf(
     token_embedding_type: str | None = None,
     threads: int | None = None,
     test_mode: bool = False,
+    cancel_token: Any | None = None,
+    timeout_s: float | None = None,
 ) -> Path:
     """Stream HF safetensors directly into a quantized GGUF via quantlab-gguf-streamer (0 B base-bf16.gguf)."""
     assert_min_bits_per_weight(ftype, test_mode=test_mode)
@@ -395,9 +396,7 @@ def stream_quantize_gguf(
         if test_mode:
             cmd.append("--allow-sub4-test-only")
 
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"quantlab-gguf-streamer failed (rc={proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
-            )
+        from quantlab_engine.scheduler.stage_proc import run_isolated_subprocess
+
+        run_isolated_subprocess(cmd, cancel_token=cancel_token, timeout_s=timeout_s)
     return out_gguf

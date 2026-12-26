@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -153,6 +152,7 @@ def verify_artifact_with_vllm(
     codec: Any | None = None,
     codec_id: str | None = None,
     data_dir: Path | None = None,
+    cancel_token: Any | None = None,
 ) -> RuntimeCheckResult | None:
     """Run isolated offline vLLM runtime check at max_model_len=2050 with <=2% HF PPL agreement (§3.4).
 
@@ -258,25 +258,30 @@ def verify_artifact_with_vllm(
             f"print({_JSON_MARKER!r} + json.dumps({{'finite': finite, 'ppl': round(ppl, 6), 'nll': round(avg_nll, 6) if math.isfinite(avg_nll) else None, 'n_tokens': len(prompt_lps), 'n_out': len(outs), 'prompt_token_ids': token_id_lists}}))",
         ]
     )
-    proc = subprocess.run(
-        [
-            exe,
-            "-c",
-            script,
-            str(artifact_dir),
-            json.dumps(prompts),
-            str(eff_max_len),
-            str(gpu_mem_util),
-            str(cpu_offload_gb),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        env=child_env,
-        check=False,
+    from quantlab_engine.scheduler.stage_proc import (
+        E_GPU_OOM,
+        StageExecutionError,
+        run_isolated_subprocess,
     )
-    if proc.returncode != 0:
-        combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
+
+    try:
+        proc = run_isolated_subprocess(
+            [
+                exe,
+                "-c",
+                script,
+                str(artifact_dir),
+                json.dumps(prompts),
+                str(eff_max_len),
+                str(gpu_mem_util),
+                str(cpu_offload_gb),
+            ],
+            env=child_env,
+            cancel_token=cancel_token,
+            timeout_s=timeout_s,
+        )
+    except StageExecutionError as exc:
+        combined = exc.detail
         err_lines = [
             ln.strip()
             for ln in combined.splitlines()
@@ -309,15 +314,17 @@ def verify_artifact_with_vllm(
                 metric_name="vllm_ppl_rel_diff",
                 value=0.0,
                 threshold=max_ppl_rel_diff,
-                details=f"FP8 vLLM check warned on sm_{hw.compute_capability[0]}{hw.compute_capability[1]} (rc={proc.returncode}): {err_tail}",
+                details=f"FP8 vLLM check warned on sm_{hw.compute_capability[0]}{hw.compute_capability[1]} ({exc.error_code}, rc={exc.returncode}): {err_tail}",
                 warning="fp8_vllm_warn_non_89_90",
             )
+        if exc.error_code == E_GPU_OOM:
+            raise
         return RuntimeCheckResult(
             passed=False,
             metric_name="vllm_ppl",
             value=float("inf"),
             threshold=200.0,
-            details=f"vLLM runtime check failed (rc={proc.returncode}): {err_tail}",
+            details=f"vLLM runtime check failed ({exc.error_code}, rc={exc.returncode}): {err_tail}",
         )
     try:
         payload = _parse_vllm_json_stdout(proc.stdout)

@@ -51,8 +51,14 @@ def detect_model_license(model_dir: Path) -> LicenseDetectionResult:
 
     license_files: list[str] = []
     notice_files: list[str] = []
+    root_resolved = model_dir.resolve()
     for child in sorted(model_dir.iterdir()):
-        if not child.is_file():
+        if child.is_symlink() or not child.is_file():
+            continue
+        try:
+            if not child.resolve().is_relative_to(root_resolved):
+                continue
+        except OSError:
             continue
         upper = child.name.upper()
         if upper.startswith(("LICENSE", "COPYING")):

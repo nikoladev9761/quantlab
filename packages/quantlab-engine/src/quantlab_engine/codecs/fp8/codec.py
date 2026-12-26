@@ -563,6 +563,7 @@ class FP8Codec(QuantCodec):
             codec=self,
             codec_id=self.codec_id,
             data_dir=ctx.metadata.get("data_dir"),
+            cancel_token=ctx.metadata.get("cancel_token"),
         )
         if vllm_res is not None:
             return vllm_res

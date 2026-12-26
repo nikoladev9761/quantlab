@@ -163,6 +163,7 @@ def _deserialize_recipe(raw: dict[str, Any], *, test_mode: bool) -> RecipeIR:
             ),
         )
         opt.validate(test_mode=test_mode)
+        assert_min_bits_per_weight(opt.option_id, test_mode=test_mode)
         assert_min_bits_per_weight(opt, test_mode=test_mode)
         tensor_assignments[str(tname)] = opt
 
@@ -435,7 +436,35 @@ class CloudBrainSolverProxy(OptimizationSolver):
         if raw_recipe is None:
             return None
 
+        # Enforce frozen alpha_schedule invariant (§7.2 #1, §9.1 Invariant 1 & 2)
+        alpha_budget = 1.0 - float(ctx.gate.familywise_confidence)
+        if math.fsum(track.alpha_schedule) > alpha_budget + 1e-12:
+            raise ValueError(
+                f"Frozen alpha_schedule sum {math.fsum(track.alpha_schedule):.6f} exceeds budget {alpha_budget:.6f}"
+            )
+        remote_alpha = body.get("alpha_schedule")
+        if remote_alpha is None and isinstance(raw_recipe, Mapping):
+            remote_alpha = raw_recipe.get("alpha_schedule")
+        if remote_alpha is not None:
+            if not isinstance(remote_alpha, Sequence) or isinstance(remote_alpha, (str, bytes)):
+                raise ValueError("Remote Cloud-Brain returned malformed alpha_schedule")
+            try:
+                remote_floats = tuple(float(a) for a in remote_alpha)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Remote Cloud-Brain returned invalid alpha_schedule: {exc}") from exc
+            if len(remote_floats) != len(track.alpha_schedule) or any(
+                not math.isfinite(a) or abs(a - b) > 1e-12
+                for a, b in zip(remote_floats, track.alpha_schedule, strict=True)
+            ):
+                raise ValueError(
+                    "Remote Cloud-Brain response attempted to alter frozen alpha_schedule"
+                )
+
         recipe = _deserialize_recipe(raw_recipe, test_mode=ctx.job.test_mode)
+        if recipe.codec_id != track.codec_id:
+            raise ValueError(
+                f"Remote Cloud-Brain returned codec_id={recipe.codec_id!r} for track {track.codec_id!r}"
+            )
         if recipe.transform is not None and recipe.transform.kind != "none":
             xform_pass = get_transform_pass(recipe.transform.kind)
             if not xform_pass.is_supported(ctx.topology, track.codec_id):

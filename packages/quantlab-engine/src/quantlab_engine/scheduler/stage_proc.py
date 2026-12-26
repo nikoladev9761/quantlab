@@ -65,7 +65,12 @@ def classify_stage_exception(exc: BaseException) -> str:
 def classify_process_exit(returncode: int, stderr: str) -> str:
     """Classify subprocess exit codes (POSIX SIGKILL=137/-9 -> E_HOST_OOM, CUDA OOM -> E_GPU_OOM)."""
     low = stderr.lower()
-    if "cuda out of memory" in low or "outofmemoryerror" in low or "cublas_status_alloc_failed" in low:
+    if (
+        "outofmemoryerror" in low
+        or "cublas_status_alloc_failed" in low
+        or "cudamalloc failed" in low
+        or ("out of memory" in low and any(k in low for k in ("cuda", "gpu", "cublas", "hip")))
+    ):
         return E_GPU_OOM
     if returncode in (-9, 137) or "std::bad_alloc" in low or "cannot allocate memory" in low:
         return E_HOST_OOM
@@ -97,6 +102,8 @@ def run_isolated_subprocess(
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
         "cwd": str(cwd) if cwd is not None else None,
         "env": dict(env) if env is not None else None,
     }
@@ -132,6 +139,7 @@ def run_isolated_subprocess(
     t_out.start()
     t_err.start()
 
+    joined = False
     try:
         while proc.poll() is None:
             if cancel_token is not None and cancel_token.is_cancelled:
@@ -147,12 +155,16 @@ def run_isolated_subprocess(
 
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
+        joined = True
+        if cancel_token is not None and cancel_token.is_cancelled:
+            cancel_token.check()
         stdout = "".join(stdout_chunks)
         stderr = "".join(stderr_chunks)
 
         elapsed = round(time.monotonic() - t0, 3)
         if proc.returncode != 0:
-            code = classify_process_exit(proc.returncode, stderr or "")
+            combined_out = f"{stderr}\n{stdout}".strip()
+            code = classify_process_exit(proc.returncode, combined_out)
             raise StageExecutionError(
                 code,
                 (stderr or stdout or f"Exited with code {proc.returncode}").strip(),
@@ -168,8 +180,9 @@ def run_isolated_subprocess(
         if proc.poll() is None:
             with suppress(OSError, subprocess.SubprocessError):
                 _terminate_proc_group(proc)
-        t_out.join(timeout=2.0)
-        t_err.join(timeout=2.0)
+        if not joined:
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
         if cancel_token is not None:
             cancel_token.unregister_process(proc)
 

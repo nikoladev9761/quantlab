@@ -191,6 +191,12 @@ class ApiKeyPanel(QWidget):
             self._apply_state("active", detail)
         elif status_code in (401, 403):
             self._apply_state("revoked", f"Server rejected key (HTTP {status_code}). Local optimization remains available.")
+        elif status_code == 426:
+            save_api_key(raw)
+            self._apply_state(
+                "offline",
+                "Client version is below server minimum (HTTP 426). Please update QuantLab Desktop.",
+            )
         else:
             # Soft verification: server unreachable/offline -> save key locally & notify
             save_api_key(raw)

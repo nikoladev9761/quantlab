@@ -446,6 +446,7 @@ class NVFP4Codec(QuantCodec):
             codec=self,
             codec_id=self.codec_id,
             data_dir=Path(data_dir) if data_dir else None,
+            cancel_token=ctx.metadata.get("cancel_token"),
         )
         if vllm_res is not None:
             return vllm_res

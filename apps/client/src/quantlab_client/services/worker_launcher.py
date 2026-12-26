@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -162,6 +163,30 @@ class WorkerLauncher(QObject):
         self._source_dir: Path | None = None
         self._scratch_dir: Path = Path.home()
         self._host_status_interval_s: float = 30.0
+        self._env_fingerprint: str = ""
+
+    @staticmethod
+    def _hash_env(env: Mapping[str, str] | None) -> str:
+        if not env:
+            return ""
+        h = hashlib.sha256()
+        for k, v in sorted((str(k), str(v)) for k, v in env.items()):
+            h.update(k.encode("utf-8"))
+            h.update(b"=")
+            h.update(v.encode("utf-8"))
+            h.update(b"\0")
+        return h.hexdigest()
+
+    def env_matches(self, env: Mapping[str, str] | None) -> bool:
+        """Return True iff the running worker's injected env matches `env` (without retaining raw secrets)."""
+        target = self._hash_env(env)
+        lock = getattr(self, "_write_lock", None)
+        if lock is not None:
+            with lock:
+                cur = self._env_fingerprint
+        else:
+            cur = self._env_fingerprint
+        return cur == target
 
     @staticmethod
     def _norm_path(p: Path | None) -> str:
@@ -197,6 +222,7 @@ class WorkerLauncher(QObject):
         source_dir: Path | None = None,
         scratch_dir: Path | None = None,
         host_status_interval_s: float = 30.0,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         with self._write_lock:
             if self._launching or (self._proc is not None and self._proc.poll() is None):
@@ -211,7 +237,12 @@ class WorkerLauncher(QObject):
             self._source_dir = source_dir
             self._scratch_dir = scratch_dir or export_dir
             self._host_status_interval_s = max(0.2, float(host_status_interval_s))
+            self._env_fingerprint = self._hash_env(env)
         cmd_list = list(cmd)
+        child_env: dict[str, str] | None = None
+        if env:
+            child_env = dict(os.environ)
+            child_env.update({str(k): str(v) for k, v in env.items()})
 
         def _launch_and_read() -> None:
             proc: subprocess.Popen[str] | None = None
@@ -224,6 +255,7 @@ class WorkerLauncher(QObject):
                     text=True,
                     encoding="utf-8",
                     bufsize=1,
+                    env=child_env,
                     creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0),
                 )
             except (OSError, subprocess.SubprocessError) as exc:
